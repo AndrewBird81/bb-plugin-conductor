@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - Each board has an Issue tracker setting: Linear (default) or GitHub Issues. Switching keeps the tickets and clears their issue data.
 - On GitHub boards, keys look like `repo#12`, branches start with the issue number, and the board reads state through `gh` on the bb server.
 - Cards, the ticket page and the thread row name the board's tracker; "GitHub says Done; N PRs still open" on GitHub boards.
 - Changing the tracker in Settings swaps the ticket key pattern to the new tracker's default unless you customised it.
+- Changing one board setting no longer resets the others to their defaults.
+- A failed Linear lookup now shows as the board's sweep warning instead of only in the log.
 
 ## 0.5.3
 
