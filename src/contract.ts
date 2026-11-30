@@ -119,9 +119,9 @@ export const ticketSchema = z.object({
   title: z.string(),
   repo: z.string().nullable(),
   projectId: z.string().nullable(),
-  linearUrl: z.string().nullable(),
-  linearState: z.string().nullable(),
-  linearStateType: z.string().nullable(),
+  trackerUrl: z.string().nullable(),
+  trackerState: z.string().nullable(),
+  trackerStateType: z.string().nullable(),
   leadThreadId: z.string(),
   implementerThreadIds: z.array(z.string()),
   environmentId: z.string().nullable(),
@@ -207,7 +207,7 @@ export const reviewSchema = z.object({
 });
 export type Review = z.infer<typeof reviewSchema>;
 
-export const linearIssueSchema = z.object({
+export const trackerIssueSchema = z.object({
   identifier: z.string(),
   title: z.string(),
   url: z.string().nullable(),
@@ -216,14 +216,14 @@ export const linearIssueSchema = z.object({
   blocks: z.array(z.object({ identifier: z.string(), title: z.string() })),
   related: z.array(z.object({ identifier: z.string(), title: z.string() })),
 });
-export type LinearIssue = z.infer<typeof linearIssueSchema>;
+export type TrackerIssue = z.infer<typeof trackerIssueSchema>;
 
 export const ticketDetailSchema = z.object({
   ticket: ticketSchema,
   decisions: z.array(decisionSchema),
   stageEvents: z.array(stageEventSchema),
   reviews: z.array(reviewSchema),
-  linear: linearIssueSchema.nullable(),
+  issue: trackerIssueSchema.nullable(),
   /** A plan file for the ticket in the plans folder that the agent has not submitted. */
   draftPlan: z.object({ path: z.string(), modifiedAt: z.number() }).nullable(),
 });

@@ -6,10 +6,12 @@ import {
 import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import plugin, { ASK_TOOL, LEGACY_TOOLS, REPORT_TOOL, SETUP_SKILL, SKILL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL } from "../server";
 import type { Board, Decision, PlanMark, PlanRound, Ticket, TicketDetail } from "../src/contract";
 import { agentInstructions, boardOptionsSchema, type BoardOptions } from "../src/options";
+import { MIGRATIONS, Store } from "../src/store";
 
 const ORCH = "thr_orch";
 
@@ -306,7 +308,7 @@ describe("ticket discovery", () => {
     expect(bc1126).toMatchObject({
       title: "Accept avatar uploads on sign-up",
       repo: "accounts-api",
-      linearState: "In Progress",
+      trackerState: "In Progress",
       leadThreadId: "thr_lead1",
       implementerThreadIds: ["thr_impl1"],
       branch: "bb/env_thr_lead1",
@@ -315,7 +317,7 @@ describe("ticket discovery", () => {
       stage: "code-review",
       openReview: { targetKey: "ref-1", gitRef: "origin/base...abc-101", state: "needs-review" },
     });
-    expect(abc102).toMatchObject({ title: "image sizes", repo: "web-api", milestone: null, linearUrl: null });
+    expect(abc102).toMatchObject({ title: "image sizes", repo: "web-api", milestone: null, trackerUrl: null });
   });
 
   it("tags each ticket thread with its ticket and role", async () => {
@@ -385,7 +387,7 @@ describe("ticket discovery", () => {
     const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
     expect(board.integrations).toEqual({ linear: false, codeReview: false });
     expect(board.sweepError).toBeNull();
-    expect(board.tickets.find((t) => t.key === "ABC-101")).toMatchObject({ title: "avatar uploads", linearUrl: null, stage: "planning" });
+    expect(board.tickets.find((t) => t.key === "ABC-101")).toMatchObject({ title: "avatar uploads", trackerUrl: null, stage: "planning" });
     expect(board.reviewsWaiting).toEqual([]);
   });
 });
@@ -515,7 +517,7 @@ describe("stage reports", () => {
     ]);
     expect(detail.ticket).toMatchObject({ stage: "code-review", reportedStage: "draft-pr" });
     expect(detail.stageEvents[0]).toMatchObject({ stage: "draft-pr", threadId: "thr_impl1" });
-    expect(detail.linear).toMatchObject({ stateName: "In Progress", blocks: [{ identifier: "ABC-105", title: "Render avatar" }] });
+    expect(detail.issue).toMatchObject({ stateName: "In Progress", blocks: [{ identifier: "ABC-105", title: "Render avatar" }] });
     expect(detail.reviews).toEqual([
       expect.objectContaining({ targetKey: "ref-1", state: "needs-review", threadId: "thr_lead1" }),
       expect.objectContaining({ targetKey: "ref-3", state: "archived", threadId: "thr_impl1" }),
@@ -1255,5 +1257,22 @@ describe("agent configuration", () => {
       { threadId: "thr_lead2" },
     );
     expect(result).toBe('ABC-102 is now "building" on the board.');
+  });
+});
+
+describe("ticket column rename", () => {
+  it("keeps Linear data on stored tickets across the column rename", () => {
+    const db = new Database(":memory:");
+    const first = MIGRATIONS.findIndex((sql) => sql.includes("RENAME COLUMN linear_url"));
+    const before = first === -1 ? MIGRATIONS : MIGRATIONS.slice(0, first);
+    for (const sql of before) db.exec(sql);
+    db.prepare(`INSERT INTO boards (id, name, orchestrator_thread_id, created_at) VALUES (1, 'B', 'thr_o', 0)`).run();
+    db.prepare(
+      `INSERT INTO tickets (board_id, key, title, linear_url, linear_state_type, lead_thread_id, updated_at)
+       VALUES (1, 'ABC-1', 't', 'https://linear.app/x', 'completed', 'thr_l', 0)`,
+    ).run();
+    for (const sql of MIGRATIONS.slice(before.length)) db.exec(sql);
+    const ticket = new Store(db).board(1).getTicket("ABC-1");
+    expect(ticket).toMatchObject({ trackerUrl: "https://linear.app/x", trackerStateType: "completed" });
   });
 });

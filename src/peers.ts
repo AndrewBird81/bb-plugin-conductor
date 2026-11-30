@@ -3,7 +3,7 @@
 // "no data" rather than failing the board.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { LinearIssue, Review, ReviewState } from "./contract";
+import type { TrackerIssue, Review, ReviewState } from "./contract";
 
 export interface LinearBinding {
   issueId: string;
@@ -85,7 +85,7 @@ const issueSchema = z.object({
 export async function linearIssue(
   bb: BbPluginApi,
   issueId: string,
-): Promise<LinearIssue | null> {
+): Promise<TrackerIssue | null> {
   try {
     const { result } = await bb.sdk.plugins.callRpc({
       pluginId: "linear",

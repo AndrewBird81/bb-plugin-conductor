@@ -27,10 +27,10 @@ export function TicketInfoRows({ threadId }: ExperimentalThreadInfoProps) {
         {STAGE_LABELS[ticket.stage]} · {data.role}
         {ticket.milestone ? ` · ${ticket.milestone}` : ""}
       </DetailRow>
-      {ticket.linearUrl && (
+      {ticket.trackerUrl && (
         <DetailRow label="Linear">
-          <UrlLink href={ticket.linearUrl} className="hover:underline">
-            {ticket.linearState ?? ticket.key}
+          <UrlLink href={ticket.trackerUrl} className="hover:underline">
+            {ticket.trackerState ?? ticket.key}
           </UrlLink>
         </DetailRow>
       )}

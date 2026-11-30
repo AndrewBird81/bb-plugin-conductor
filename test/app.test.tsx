@@ -40,9 +40,9 @@ const ticket: Ticket = {
   title: "Accept avatar uploads on sign-up",
   repo: "accounts-api",
   projectId: "proj_api",
-  linearUrl: "https://linear.app/acme/issue/ABC-101",
-  linearState: "In Progress",
-  linearStateType: "started",
+  trackerUrl: "https://linear.app/acme/issue/ABC-101",
+  trackerState: "In Progress",
+  trackerStateType: "started",
   doneAt: null,
   archive: null,
   blockedBy: [],
@@ -343,7 +343,7 @@ describe("done tickets", () => {
       decisions: [],
       stageEvents: [{ kind: "archived" as const, stage: null, note: "Archived 2 threads", threadId: null, at: 1 }],
       reviews: [],
-      linear: null,
+      issue: null,
     };
     const slot = renderSlot(app.navPanels[0]!, { subPath: "1/ABC-112" }, {
       rpc: {
@@ -363,7 +363,7 @@ describe("done tickets", () => {
 
 describe("Linear and open PRs", () => {
   it("notes when Linear says Done while PRs are still open", async () => {
-    const closedEarly: Board = { ...board, tickets: [ticket, { ...drafted, linearStateType: "completed", linearState: "Done" }] };
+    const closedEarly: Board = { ...board, tickets: [ticket, { ...drafted, trackerStateType: "completed", trackerState: "Done" }] };
     const slot = renderSlot(app.navPanels[0]!, { subPath: "1" }, { rpc: rpc([decision], [summary], closedEarly) });
     cleanup = () => slot.lifecycle.unmount();
     await slot.findByText("Accept avatar uploads on sign-up");

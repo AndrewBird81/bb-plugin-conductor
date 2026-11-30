@@ -28,9 +28,17 @@ const exportSchema = z.object({
 });
 
 /** Columns of the Phase Board tables that Conductor keeps, per table. */
+/** Phase Board exports predate the tracker rename and still name these columns linear_*. */
+const LEGACY_COLUMNS: Record<string, string> = {
+  linear_url: "tracker_url",
+  linear_issue_id: "tracker_issue_id",
+  linear_state: "tracker_state",
+  linear_state_type: "tracker_state_type",
+};
+
 const IMPORT_COLUMNS: Record<TableName, string[]> = {
   tickets: [
-    "key", "title", "repo", "project_id", "linear_url", "linear_issue_id", "linear_state", "lead_thread_id",
+    "key", "title", "repo", "project_id", "tracker_url", "tracker_issue_id", "tracker_state", "lead_thread_id",
     "environment_id", "branch", "base", "reported_milestone", "reported_stage", "reported_at", "stage_note",
     "prs_json", "updated_at",
   ],
@@ -448,10 +456,13 @@ export class Conductor {
       });
       const out: Record<TableName, number> = { tickets: 0, thread_tickets: 0, decisions: 0, stage_events: 0 };
       for (const table of Object.keys(IMPORT_COLUMNS) as TableName[]) {
-        const rows = (exported.tables[table] ?? []).map((row) => ({
-          board_id: board.id,
-          ...Object.fromEntries(IMPORT_COLUMNS[table].filter((c) => c in row).map((c) => [c, row[c]])),
-        }));
+        const rows = (exported.tables[table] ?? []).map((raw) => {
+          const row = Object.fromEntries(Object.entries(raw).map(([c, v]) => [LEGACY_COLUMNS[c] ?? c, v]));
+          return {
+            board_id: board.id,
+            ...Object.fromEntries(IMPORT_COLUMNS[table].filter((c) => c in row).map((c) => [c, row[c]])),
+          };
+        });
         this.store.insertRows(table, rows);
         out[table] = rows.length;
       }

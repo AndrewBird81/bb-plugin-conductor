@@ -130,7 +130,7 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
   if (error) return <Empty>{errorText(error)}</Empty>;
   if (!data) return <Empty>Loading…</Empty>;
   if (!data.detail) return <Empty>No ticket {ticketKey} on the board.</Empty>;
-  const { ticket, decisions, stageEvents, reviews, linear, draftPlan } = data.detail;
+  const { ticket, decisions, stageEvents, reviews, issue, draftPlan } = data.detail;
 
   return (
     <>
@@ -154,16 +154,16 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
             </span>
           )}
           {ticket.milestone && <span>{ticket.milestone}</span>}
-          {ticket.linearState && <span>Linear: {ticket.linearState}</span>}
+          {ticket.trackerState && <span>Linear: {ticket.trackerState}</span>}
           <span className="text-foreground">{STAGE_LABELS[ticket.stage]}</span>
           {ticket.stageNote && <span>“{ticket.stageNote}”</span>}
         </p>
         {ticket.stage === "done" && <ArchiveLine boardId={boardId} ticket={ticket} />}
         {ticket.stage === "blocked" && <BlockedNote ticket={ticket} />}
         <div className="flex flex-wrap gap-2">
-          {ticket.linearUrl && (
+          {ticket.trackerUrl && (
             <Button asChild size="sm" variant="outline">
-              <UrlLink href={ticket.linearUrl}>Linear</UrlLink>
+              <UrlLink href={ticket.trackerUrl}>Linear</UrlLink>
             </Button>
           )}
           <Button size="sm" variant="outline" onClick={() => openAgent(ticket.leadThreadId, `${ticket.key} lead`)}>
@@ -246,8 +246,8 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
         </Section>
       )}
 
-      {linear ? (
-        <LinearSection boardId={boardId} linear={linear} />
+      {issue ? (
+        <LinearSection boardId={boardId} issue={issue} />
       ) : (
         integrations &&
         !integrations.linear && (
@@ -345,7 +345,7 @@ function PullRequests({ ticket }: { ticket: Ticket }) {
   );
 }
 
-function LinearSection({ boardId, linear }: { boardId: number; linear: NonNullable<TicketDetail["linear"]> }) {
+function LinearSection({ boardId, issue }: { boardId: number; issue: NonNullable<TicketDetail["issue"]> }) {
   const openTicket = useOpenTicket();
   const relation = (label: string, items: { identifier: string; title: string }[]) =>
     items.length > 0 && (
@@ -369,13 +369,13 @@ function LinearSection({ boardId, linear }: { boardId: number; linear: NonNullab
   return (
     <Section title="Linear">
       <div className="space-y-2 text-sm">
-        {relation("Blocks", linear.blocks)}
-        {relation("Related", linear.related)}
-        {linear.description && (
+        {relation("Blocks", issue.blocks)}
+        {relation("Related", issue.related)}
+        {issue.description && (
           <details className="rounded-lg border border-border px-3 py-2">
             <summary className="cursor-pointer text-muted-foreground">Description and acceptance criteria</summary>
             <div className="pt-2">
-              <Markdown content={linear.description} />
+              <Markdown content={issue.description} />
             </div>
           </details>
         )}

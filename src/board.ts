@@ -154,7 +154,7 @@ export class BoardEngine {
     for (const [lead, keys] of byLead) {
       for (let i = 0; i < keys.length; i += 24) {
         for (const issue of (await linearResolve(this.bb, keys.slice(i, i + 24), lead)).values()) {
-          this.store.setLinearState(issue.identifier, issue.stateName, issue.stateType);
+          this.store.setTrackerState(issue.identifier, issue.stateName, issue.stateType);
         }
       }
     }
@@ -329,7 +329,7 @@ export class BoardEngine {
       reportedAfterReview: (ticket.reportedAt ?? 0) > (review?.sentAt ?? Infinity),
       planRound: planRound as "open" | "approved" | "changes_requested" | null,
       agentRunning: running,
-      trackerDone: ticket.linearStateType === "completed",
+      trackerDone: ticket.trackerStateType === "completed",
       landed: this.landings.landed(ticket.prs),
     });
     return {
@@ -426,7 +426,7 @@ export class BoardEngine {
       const why =
         ticket.stageSource === "reported"
           ? null
-          : ticket.linearStateType === "completed"
+          : ticket.trackerStateType === "completed"
             ? "Linear has it completed"
             : "Its PRs reached the default branch";
       this.store.setDone(ticket.key, ticket.stage === "done", why);
@@ -661,8 +661,8 @@ export class BoardEngine {
   async detail(key: string): Promise<TicketDetail | null> {
     const stored = this.store.getTicket(key);
     if (!stored) return null;
-    const issueId = this.store.linearIssueId(key);
-    const [linear, reviews, draftPlan] = await Promise.all([
+    const issueId = this.store.trackerIssueId(key);
+    const [issue, reviews, draftPlan] = await Promise.all([
       issueId && this.integrations().linear ? linearIssue(this.bb, issueId) : Promise.resolve(null),
       this.integrations().codeReview ? reviewsForThreads(this.bb, this.store.threadIds(key)) : Promise.resolve([]),
       this.draftPlan(key),
@@ -674,7 +674,7 @@ export class BoardEngine {
       reviews: this.assignReviews(reviews)
         .filter((r) => r.ticketKey === key)
         .map(({ ticketKey: _, ...review }) => review),
-      linear,
+      issue,
       // A file already sent as the open round is not a draft.
       draftPlan: draftPlan && stored.planRound?.status === "open" && stored.planRound.path === draftPlan.path ? null : draftPlan,
     };
@@ -715,10 +715,10 @@ export class BoardEngine {
       key: wanted,
       threadId,
       title: linear?.title ?? null,
-      linearUrl: linear?.url ?? null,
-      linearIssueId: linear?.issueId || null,
-      linearState: linear?.stateName ?? null,
-      linearStateType: linear?.stateType ?? null,
+      trackerUrl: linear?.url ?? null,
+      trackerIssueId: linear?.issueId || null,
+      trackerState: linear?.stateName ?? null,
+      trackerStateType: linear?.stateType ?? null,
     });
     return wanted;
   }

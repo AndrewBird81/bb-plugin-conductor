@@ -130,6 +130,10 @@ export const MIGRATIONS = [
   `ALTER TABLE tickets ADD COLUMN blocked_at INTEGER`,
   // Blocking tickets whose Done the blocked agent was already told about.
   `ALTER TABLE tickets ADD COLUMN blocked_told_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE tickets RENAME COLUMN linear_url TO tracker_url`,
+  `ALTER TABLE tickets RENAME COLUMN linear_issue_id TO tracker_issue_id`,
+  `ALTER TABLE tickets RENAME COLUMN linear_state TO tracker_state`,
+  `ALTER TABLE tickets RENAME COLUMN linear_state_type TO tracker_state_type`,
 ];
 
 export interface BoardRecord {
@@ -148,11 +152,11 @@ export interface DiscoveredTicket {
   title: string;
   repo: string | null;
   projectId: string | null;
-  linearUrl: string | null;
-  linearIssueId: string | null;
-  linearState: string | null;
+  trackerUrl: string | null;
+  trackerIssueId: string | null;
+  trackerState: string | null;
   /** Linear's workflow state type: backlog, unstarted, started, completed or canceled. */
-  linearStateType: string | null;
+  trackerStateType: string | null;
   leadThreadId: string;
   environmentId: string | null;
   branch: string | null;
@@ -195,10 +199,10 @@ interface TicketRow {
   title: string;
   repo: string | null;
   project_id: string | null;
-  linear_url: string | null;
-  linear_issue_id: string | null;
-  linear_state: string | null;
-  linear_state_type: string | null;
+  tracker_url: string | null;
+  tracker_issue_id: string | null;
+  tracker_state: string | null;
+  tracker_state_type: string | null;
   done_at: number | null;
   blocked_by_json: string;
   blocked_at: number | null;
@@ -499,21 +503,21 @@ export class BoardStore {
     this.db.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO tickets (board_id, key, title, repo, project_id, linear_url, linear_issue_id,
-             linear_state, linear_state_type, lead_thread_id, environment_id, branch, base, updated_at)
-           VALUES (@boardId, @key, @title, @repo, @projectId, @linearUrl, @linearIssueId,
-             @linearState, @linearStateType, @leadThreadId, @environmentId, @branch, @base, @at)
+          `INSERT INTO tickets (board_id, key, title, repo, project_id, tracker_url, tracker_issue_id,
+             tracker_state, tracker_state_type, lead_thread_id, environment_id, branch, base, updated_at)
+           VALUES (@boardId, @key, @title, @repo, @projectId, @trackerUrl, @trackerIssueId,
+             @trackerState, @trackerStateType, @leadThreadId, @environmentId, @branch, @base, @at)
            ON CONFLICT(board_id, key) DO UPDATE SET
              title = excluded.title, repo = excluded.repo, project_id = excluded.project_id,
-             linear_url = COALESCE(excluded.linear_url, tickets.linear_url),
-             linear_issue_id = COALESCE(excluded.linear_issue_id, tickets.linear_issue_id),
-             linear_state = COALESCE(excluded.linear_state, tickets.linear_state),
-             linear_state_type = COALESCE(excluded.linear_state_type, tickets.linear_state_type),
+             tracker_url = COALESCE(excluded.tracker_url, tickets.tracker_url),
+             tracker_issue_id = COALESCE(excluded.tracker_issue_id, tickets.tracker_issue_id),
+             tracker_state = COALESCE(excluded.tracker_state, tickets.tracker_state),
+             tracker_state_type = COALESCE(excluded.tracker_state_type, tickets.tracker_state_type),
              lead_thread_id = excluded.lead_thread_id, environment_id = excluded.environment_id,
              branch = excluded.branch, base = excluded.base,
              updated_at = CASE WHEN tickets.title IS excluded.title AND tickets.branch IS excluded.branch
-               AND tickets.base IS excluded.base AND tickets.linear_state IS excluded.linear_state
-               AND tickets.linear_state_type IS excluded.linear_state_type
+               AND tickets.base IS excluded.base AND tickets.tracker_state IS excluded.tracker_state
+               AND tickets.tracker_state_type IS excluded.tracker_state_type
                THEN tickets.updated_at ELSE excluded.updated_at END`,
         )
         .run({ ...found, implementerThreadIds: undefined, boardId: this.boardId, at });
@@ -556,10 +560,10 @@ export class BoardStore {
     key: string;
     threadId: string;
     title: string | null;
-    linearUrl: string | null;
-    linearIssueId: string | null;
-    linearState: string | null;
-    linearStateType: string | null;
+    trackerUrl: string | null;
+    trackerIssueId: string | null;
+    trackerState: string | null;
+    trackerStateType: string | null;
   }): void {
     const [link] = this.threadTickets(input.threadId);
     if (!link) throw new Error(`Thread ${input.threadId} is not on the board.`);
@@ -567,15 +571,15 @@ export class BoardStore {
     this.db.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO tickets (board_id, key, title, repo, project_id, linear_url, linear_issue_id, linear_state,
-             linear_state_type, lead_thread_id, environment_id, updated_at)
+          `INSERT INTO tickets (board_id, key, title, repo, project_id, tracker_url, tracker_issue_id, tracker_state,
+             tracker_state_type, lead_thread_id, environment_id, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(board_id, key) DO UPDATE SET
              title = COALESCE(excluded.title, tickets.title),
-             linear_url = COALESCE(excluded.linear_url, tickets.linear_url),
-             linear_issue_id = COALESCE(excluded.linear_issue_id, tickets.linear_issue_id),
-             linear_state = COALESCE(excluded.linear_state, tickets.linear_state),
-             linear_state_type = COALESCE(excluded.linear_state_type, tickets.linear_state_type)`,
+             tracker_url = COALESCE(excluded.tracker_url, tickets.tracker_url),
+             tracker_issue_id = COALESCE(excluded.tracker_issue_id, tickets.tracker_issue_id),
+             tracker_state = COALESCE(excluded.tracker_state, tickets.tracker_state),
+             tracker_state_type = COALESCE(excluded.tracker_state_type, tickets.tracker_state_type)`,
         )
         .run(
           this.boardId,
@@ -583,10 +587,10 @@ export class BoardStore {
           input.title ?? input.key,
           home.repo,
           home.project_id,
-          input.linearUrl,
-          input.linearIssueId,
-          input.linearState,
-          input.linearStateType,
+          input.trackerUrl,
+          input.trackerIssueId,
+          input.trackerState,
+          input.trackerStateType,
           home.lead_thread_id,
           home.environment_id,
           this.now(),
@@ -610,14 +614,23 @@ export class BoardStore {
     return row ? this.toTicket(row) : null;
   }
 
-  setLinearState(key: string, stateName: string | null, stateType: string | null): void {
+  setTrackerState(key: string, stateName: string | null, stateType: string | null): void {
     this.db
-      .prepare(`UPDATE tickets SET linear_state = ?, linear_state_type = ? WHERE board_id = ? AND key = ?`)
+      .prepare(`UPDATE tickets SET tracker_state = ?, tracker_state_type = ? WHERE board_id = ? AND key = ?`)
       .run(stateName, stateType, this.boardId, key);
   }
 
-  linearIssueId(key: string): string | null {
-    return this.row(key)?.linear_issue_id ?? null;
+  trackerIssueId(key: string): string | null {
+    return this.row(key)?.tracker_issue_id ?? null;
+  }
+
+  clearTrackerFields(): void {
+    this.db
+      .prepare(
+        `UPDATE tickets SET tracker_url = NULL, tracker_issue_id = NULL, tracker_state = NULL, tracker_state_type = NULL
+         WHERE board_id = ?`,
+      )
+      .run(this.boardId);
   }
 
   private row(key: string): TicketRow | undefined {
@@ -843,9 +856,9 @@ export class BoardStore {
       title: row.title,
       repo: row.repo,
       projectId: row.project_id,
-      linearUrl: row.linear_url,
-      linearState: row.linear_state,
-      linearStateType: row.linear_state_type,
+      trackerUrl: row.tracker_url,
+      trackerState: row.tracker_state,
+      trackerStateType: row.tracker_state_type,
       leadThreadId: row.lead_thread_id,
       implementerThreadIds: implementers,
       environmentId: row.environment_id,
