@@ -304,16 +304,16 @@ export const rpcContract = defineRpcContract({
   "boards.remove": { input: boardIdInput, output: z.object({ removed: z.boolean() }) },
   "board.list": { input: boardIdInput, output: boardSchema },
   "board.ticket": {
-    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(40) }).strict(),
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
     output: z.object({ detail: ticketDetailSchema.nullable() }),
   },
   "board.refresh": { input: boardIdInput, output: boardSchema },
   "ticket.tellUnblocked": {
-    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(40) }).strict(),
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
     output: z.object({ ticket: ticketSchema }),
   },
   "ticket.unarchive": {
-    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(40) }).strict(),
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
     output: z.object({ ticket: ticketSchema }),
   },
   "decisions.list": {
@@ -352,7 +352,7 @@ export const rpcContract = defineRpcContract({
   /** Open plan rounds on every board, for the inbox and the badge. */
   "plans.waiting": { input: z.null(), output: z.object({ rounds: z.array(planRoundSchema) }) },
   "plans.list": {
-    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(40) }).strict(),
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
     output: z.object({ rounds: z.array(planRoundSchema) }),
   },
   "plans.get": {

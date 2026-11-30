@@ -102,7 +102,9 @@ The first rule that matches wins:
 4. **Done** when Linear has the issue in a completed state and every PR on
    the ticket is merged or closed. Linear often closes a ticket when the first
    PR of a chain merges; until the rest land, the card says "Linear says Done;
-   N PRs still open".
+   N PRs still open". On a GitHub board, Done comes when the issue is closed
+   as completed and every PR is merged or closed; an issue closed as not
+   planned does not count.
 5. **Blocked** when an agent reports it, until it reports another stage.
 6. **In review** when a PR is open for review; **In milestone** when all PRs
    are merged; **Done** once those PRs have reached the default branch: merged

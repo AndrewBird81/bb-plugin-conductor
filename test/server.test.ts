@@ -595,8 +595,95 @@ describe("GitHub issues", () => {
     expect(board.tickets).toEqual([]);
     expect(dots.ghCalls).toEqual([]);
 
-    const owner = await gitHubBoard({ board: { githubOwner: "acme/../x" } });
-    expect(owner.ghCalls.filter((path) => path.includes("/issues/"))).toEqual([]);
+    const owner = await gitHubBoard({
+      board: { githubOwner: "acme/../x" },
+      world: { children: { [ORCH]: [thread("thr_lead1", ORCH, "#12 avatar uploads"), thread("thr_lead4", ORCH, "billing#3 x")] } },
+    });
+    expect(new Set(owner.ghCalls.filter((path) => path.includes("/issues/")))).toEqual(new Set(["repos/acme/accounts-api/issues/12"]));
+  });
+
+  it("takes the owner from the lead's remote when the repos match, else from the board", async () => {
+    for (const githubOwner of ["", "other"]) {
+      const { ghCalls } = await gitHubBoard({ board: { githubOwner } });
+      expect(ghCalls).toContain("repos/acme/accounts-api/issues/12");
+      expect(ghCalls.filter((path) => path.startsWith("repos/other/"))).toEqual([]);
+    }
+    const other = await gitHubBoard({
+      board: { githubOwner: "other" },
+      world: { children: { [ORCH]: [thread("thr_lead4", ORCH, "billing#3 x")] } },
+    });
+    expect(other.ghCalls).toContain("repos/other/billing/issues/3");
+    const none = await gitHubBoard({
+      board: { githubOwner: "" },
+      world: { children: { [ORCH]: [thread("thr_lead4", ORCH, "billing#3 x")] } },
+    });
+    expect(none.ghCalls.filter((path) => path.includes("/issues/"))).toEqual([]);
+  });
+
+  it("stops asking about a Done ticket whose issue is finished", async () => {
+    const { harness, ghCalls } = await gitHubBoard({
+      github: github({
+        "repos/acme/accounts-api/issues/12": JSON.stringify({ state: "closed", state_reason: "completed", title: "Avatar uploads" }),
+        "repos/acme/accounts-api/issues/13": JSON.stringify({ state: "open", title: "Profile page" }),
+      }),
+    });
+    await harness.behavior.callAgentTool(
+      REPORT_TOOL,
+      { stage: "in-review", prs: [{ repo: "accounts-api", number: 40, state: "merged" }] },
+      { threadId: "thr_lead1" },
+    );
+    expect(await ticketOf(harness, "accounts-api#12")).toMatchObject({ stage: "done" });
+    ghCalls.length = 0;
+    await harness.behavior.callRpc("board.refresh", { boardId: 1 });
+    expect(ghCalls).not.toContain("repos/acme/accounts-api/issues/12");
+    expect(ghCalls).toContain("repos/acme/accounts-api/issues/13");
+  });
+
+  it("gives a pull request number no issue data", async () => {
+    const { harness } = await gitHubBoard({
+      world: { children: { [ORCH]: [thread("thr_lead1", ORCH, "#45 avatar uploads")] } },
+      github: {
+        "repos/acme/accounts-api/issues/45": JSON.stringify({
+          state: "closed",
+          state_reason: "completed",
+          title: "Avatar PR",
+          html_url: "https://github.com/acme/accounts-api/pull/45",
+          pull_request: { url: "https://api.github.com/repos/acme/accounts-api/pulls/45" },
+        }),
+      },
+    });
+    expect(await ticketOf(harness, "accounts-api#45")).toMatchObject({ trackerState: null, trackerUrl: null });
+  });
+
+  it("matches the head of a compared review ref", async () => {
+    const { harness, world } = await gitHubBoard();
+    await harness.behavior.callAgentTool(REPORT_TOOL, { ticket: "#13", stage: "building" }, { threadId: "thr_lead1" });
+    const waiting = async (gitRef: string) => {
+      world.round = { userArchivedAt: null, gitRef };
+      await harness.behavior.callRpc("reviews.poll", null);
+      return ((await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board).reviewsWaiting.map((r) => r.ticketKey);
+    };
+    expect(await waiting("origin/main...12-fix-login")).toEqual(["accounts-api#12"]);
+    expect(await waiting("origin/main...13-fix-login")).toEqual(["accounts-api#13"]);
+    expect(await waiting("origin/12-x...13-y")).toEqual(["accounts-api#13"]);
+  });
+
+  it("falls back to the GitHub pattern when the board's pattern is blank", async () => {
+    const { harness } = await gitHubBoard({ board: { ticketPattern: "" } });
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets.map((t) => t.key).sort()).toEqual(["accounts-api#12", "accounts-api#13", "web-api#7"]);
+  });
+
+  it("takes ticket keys longer than 40 characters", async () => {
+    const repo = "customer-accounts-and-billing-reconciliation-api";
+    const { harness } = await gitHubBoard({
+      world: { children: { [ORCH]: [thread("thr_lead4", ORCH, `${repo}#12 long repo`)] } },
+    });
+    expect(await harness.behavior.callAgentTool(REPORT_TOOL, { ticket: `${repo}#12`, stage: "building" }, { threadId: "thr_lead4" })).toBe(
+      `${repo}#12 is now "building" on the board.`,
+    );
+    const { detail } = (await harness.behavior.callRpc("board.ticket", { boardId: 1, key: `${repo}#12` })) as { detail: TicketDetail | null };
+    expect(detail).not.toBeNull();
   });
 
   it("warns when the project remotes cannot be read", async () => {

@@ -36,6 +36,7 @@ const issueSchema = z.object({
   title: z.string(),
   html_url: z.string().nullable().optional().catch(null),
   body: z.string().nullable().optional().catch(null),
+  pull_request: z.unknown().optional(),
 });
 
 const linkedSchema = z.object({
@@ -102,7 +103,7 @@ export class GithubTracker implements IssueTracker {
       if (!repo || !number) continue;
       const owner = await this.ownerFor(repo, ctx.projectId);
       if (!owner) continue;
-      const issue = await this.read(`repos/${owner}/${repo}/issues/${number}`, issueSchema);
+      const issue = await this.readIssue(`repos/${owner}/${repo}/issues/${number}`);
       if (!issue) continue;
       out.set(key, {
         key,
@@ -120,7 +121,7 @@ export class GithubTracker implements IssueTracker {
     if (!owner || !OWNER.test(owner) || !repo || repo.startsWith(".") || !number) return null;
     const path = `repos/${owner}/${repo}/issues/${number}`;
     const [issue, blocking, parent, subIssues] = await Promise.all([
-      this.read(path, issueSchema),
+      this.readIssue(path),
       this.read(`${path}/dependencies/blocking`, z.array(linkedSchema)),
       this.read(`${path}/parent`, linkedSchema),
       this.read(`${path}/sub_issues`, z.array(linkedSchema)),
@@ -144,7 +145,9 @@ export class GithubTracker implements IssueTracker {
   matchesBranch(key: string, branch: string): boolean {
     const number = key.split("#")[1];
     if (!number) return false;
-    return new RegExp(`^${number}(-|$)`).test(branch.split("/").at(-1) ?? "");
+    // A Code Review Workspace ref is `base...head`; only the head names the ticket.
+    const head = branch.split("...").at(-1) ?? "";
+    return new RegExp(`^${number}(-|$)`).test(head.split("/").at(-1) ?? "");
   }
 
   matchesPlanFile(key: string, fileName: string): boolean {
@@ -156,9 +159,15 @@ export class GithubTracker implements IssueTracker {
 
   private async ownerFor(repo: string, projectId: string | null): Promise<string | null> {
     if (repo.startsWith(".")) return null;
-    const remote = this.owner.trim() ? null : await this.remoteOf(projectId);
-    const owner = this.owner.trim() || (remote && remote.repo.toLowerCase() === repo ? remote.owner : null);
+    const remote = await this.remoteOf(projectId);
+    const owner = remote && remote.repo.toLowerCase() === repo ? remote.owner : this.owner.trim();
     return owner && OWNER.test(owner) ? owner : null;
+  }
+
+  /** The issues endpoint also serves pull requests; those are not issues. */
+  private async readIssue(path: string): Promise<z.infer<typeof issueSchema> | null> {
+    const issue = await this.read(path, issueSchema);
+    return issue && issue.pull_request === undefined ? issue : null;
   }
 
   private async remoteOf(projectId: string | null): Promise<Remote | null> {

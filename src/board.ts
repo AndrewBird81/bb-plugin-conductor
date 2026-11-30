@@ -22,7 +22,7 @@ import {
 import { ticketBlocker, workspaceBlocker } from "./archive";
 import { discoverTickets } from "./discovery";
 import type { Gh, Landings } from "./github";
-import { compileRegex, DEFAULT_TICKET_PATTERN, milestoneFor, type BoardOptions } from "./options";
+import { compileRegex, defaultTicketPattern, milestoneFor, type BoardOptions } from "./options";
 import { reviewsForThreads } from "./peers";
 import { checkPlanPath, PLAN_MAX_BYTES } from "./plans";
 import { decideStage } from "./stages";
@@ -82,7 +82,7 @@ export class BoardEngine {
     const board = this.store.record();
     return {
       orchestratorThreadId: board.orchestratorThreadId,
-      ticketPattern: compileRegex(board.options.ticketPattern, DEFAULT_TICKET_PATTERN),
+      ticketPattern: compileRegex(board.options.ticketPattern, defaultTicketPattern(board.options.issueTracker)),
       plansDir: board.options.plansDir.trim() || null,
       options: board.options,
     };
@@ -156,11 +156,14 @@ export class BoardEngine {
     await this.refreshLandings(this.store.listTickets());
   }
 
-  /** Tickets without a thread binding of their own, looked up by key in their lead's tracker scope. */
+  /**
+   * Tickets without a thread binding of their own, looked up by key in their lead's tracker scope.
+   * Finished tickets are skipped so a long-lived board does not re-read every closed issue each sweep.
+   */
   private async refreshTrackerStates(tracker: IssueTracker, bound: Set<string>): Promise<void> {
     const byLead = new Map<string, { projectId: string | null; keys: string[] }>();
     for (const t of this.store.listTickets()) {
-      if (bound.has(t.key)) continue;
+      if (bound.has(t.key) || this.finished(t)) continue;
       const group = byLead.get(t.leadThreadId) ?? { projectId: t.projectId, keys: [] };
       group.keys.push(t.key);
       byLead.set(t.leadThreadId, group);
@@ -174,6 +177,12 @@ export class BoardEngine {
         }
       }
     }
+  }
+
+  private finished(ticket: Ticket): boolean {
+    if (ticket.trackerStateType !== "completed" && ticket.trackerStateType !== "canceled") return false;
+    const { stage, archive } = this.withStage(ticket, false);
+    return stage === "done" || archive?.state === "archived";
   }
 
   /** Asks GitHub about tickets that are In milestone by their PRs. */

@@ -46,7 +46,7 @@ const askParameters = z.object({
   recommendation: z.string().trim().max(120).optional(),
   reasoning: z.string().trim().min(1).max(4000),
   blocking: z.boolean(),
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
 });
 
 const prInput = z
@@ -62,23 +62,23 @@ const prInput = z
   .refine((pr) => pr.state !== "local" || pr.label, 'Give work that is not pushed a label, e.g. "route PR"');
 
 const reportParameters = z.object({
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
   stage: reportedStageSchema.optional(),
   note: z.string().trim().max(500).optional(),
   milestone: z.string().trim().max(40).optional(),
   prs: z.array(prInput).max(12).optional(),
   /** With stage blocked: the ticket keys this ticket waits on. */
-  blockedBy: z.array(z.string().trim().min(1).max(40)).max(5).optional(),
+  blockedBy: z.array(z.string().trim().min(1).max(120)).max(5).optional(),
 });
 
 const submitPlanParameters = z.object({
   path: z.string().trim().min(1).max(1000),
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
   summary: z.string().trim().max(500).optional(),
 });
 
 const withdrawPlanParameters = z.object({
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
   note: z.string().trim().max(500).optional(),
 });
 
@@ -406,7 +406,7 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
         }),
         "withdraw-plan": cliCommand({
           summary: "Withdraw a ticket's open plan round; the ticket goes back to planning",
-          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123", required: true }],
+          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123 or repo#12", required: true }],
           options: { ...boardOption, note: { type: "string", description: "Why (max 500 chars), kept in the ticket's history" } },
           async run({ positionals, options }) {
             const round = await conductor.withdrawPlan(null, {
@@ -428,7 +428,7 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
         }),
         unarchive: cliCommand({
           summary: "Unarchive a Done ticket's threads; the board then leaves them alone",
-          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123", required: true }],
+          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123 or repo#12", required: true }],
           options: boardOption,
           async run({ positionals, options }) {
             const ticket = await conductor.unarchive(boardOf(options.board), positionals.ticket as string);
@@ -437,7 +437,7 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
         }),
         report: cliCommand({
           summary: "Set a ticket's stage, PRs, milestone or note (as an agent's report would)",
-          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123", required: true }],
+          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123 or repo#12", required: true }],
           options: {
             ...boardOption,
             thread: {
