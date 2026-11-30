@@ -172,8 +172,8 @@ export class LinearTracker implements IssueTracker {
     return branch.toLowerCase().includes(key.toLowerCase());
   }
 
-  planTag(key: string): string {
-    return `-${key.toLowerCase().replace(/-/g, "")}-`;
+  matchesPlanFile(key: string, fileName: string): boolean {
+    return fileName.includes(`-${key.toLowerCase().replace(/-/g, "")}-`);
   }
 
   private fail(message: string): void {

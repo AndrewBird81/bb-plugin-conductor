@@ -28,7 +28,8 @@ export interface IssueTracker {
   resolve(keys: string[], ctx: TrackerContext): Promise<Map<string, TrackerRef>>;
   issue(issueId: string): Promise<TrackerIssue | null>;
   matchesBranch(key: string, branch: string): boolean;
-  planTag(key: string): string;
+  /** Whether a `<date>-<key>-<slug>.md` file in the plans folder is this ticket's plan. */
+  matchesPlanFile(key: string, fileName: string): boolean;
   /** Last failure this sweep, for the sweep warning; null when fine. */
   readonly warning: string | null;
 }

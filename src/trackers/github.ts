@@ -28,6 +28,7 @@ export function parseGithubRemote(url: string | null): Remote | null {
 }
 
 const KEY = /^([\w.-]*)#(\d+)$/;
+const OWNER = /^[A-Za-z0-9-]+$/;
 
 const issueSchema = z.object({
   state: z.string(),
@@ -81,10 +82,11 @@ export class GithubTracker implements IssueTracker {
   async canonicalKey(raw: string, ctx: TrackerContext): Promise<string | null> {
     const match = this.normalizeKey(raw).match(KEY);
     if (!match) return null;
-    const [, repo, number] = match;
-    if (repo) return `${repo}#${number}`;
-    const remote = await this.remoteOf(ctx.projectId);
-    return remote ? `${remote.repo.toLowerCase()}#${number}` : null;
+    const [, named, number] = match;
+    const repo = named || (await this.remoteOf(ctx.projectId))?.repo.toLowerCase();
+    // The repo goes into a `gh api` path.
+    if (!repo || repo.startsWith(".")) return null;
+    return `${repo}#${number}`;
   }
 
   async bindings(_leadThreadIds: string[]): Promise<Map<string, TrackerRef>> {
@@ -115,7 +117,7 @@ export class GithubTracker implements IssueTracker {
 
   async issue(issueId: string): Promise<TrackerIssue | null> {
     const [, owner, repo, number] = issueId.match(/^([^/\s]+)\/([\w.-]+)#(\d+)$/) ?? [];
-    if (!owner || !repo || !number) return null;
+    if (!owner || !OWNER.test(owner) || !repo || repo.startsWith(".") || !number) return null;
     const path = `repos/${owner}/${repo}/issues/${number}`;
     const [issue, blocking, parent, subIssues] = await Promise.all([
       this.read(path, issueSchema),
@@ -145,14 +147,18 @@ export class GithubTracker implements IssueTracker {
     return new RegExp(`^${number}(-|$)`).test(branch.split("/").at(-1) ?? "");
   }
 
-  planTag(key: string): string {
-    return `-${key.toLowerCase().replace("#", "-")}-`;
+  matchesPlanFile(key: string, fileName: string): boolean {
+    const [repo, number] = key.toLowerCase().split("#");
+    if (!repo || !number) return false;
+    // Anchored after the date, so `api#12` does not match an `accounts-api-12` plan.
+    return new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${repo.replace(/\./g, "\\.")}-${number}-`).test(fileName.toLowerCase());
   }
 
   private async ownerFor(repo: string, projectId: string | null): Promise<string | null> {
-    if (this.owner.trim()) return this.owner.trim();
-    const remote = await this.remoteOf(projectId);
-    return remote && remote.repo.toLowerCase() === repo ? remote.owner : null;
+    if (repo.startsWith(".")) return null;
+    const remote = this.owner.trim() ? null : await this.remoteOf(projectId);
+    const owner = this.owner.trim() || (remote && remote.repo.toLowerCase() === repo ? remote.owner : null);
+    return owner && OWNER.test(owner) ? owner : null;
   }
 
   private async remoteOf(projectId: string | null): Promise<Remote | null> {
@@ -169,6 +175,7 @@ export class GithubTracker implements IssueTracker {
       })
       .catch((error: unknown) => {
         this.bb.log.warn(`projects for GitHub remotes: ${String(error)}`);
+        this.warning = `GitHub issues unavailable: ${firstLine(error)}`;
         return new Map<string, Remote>();
       });
     return (await this.remotes).get(projectId) ?? null;

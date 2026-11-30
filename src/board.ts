@@ -240,8 +240,8 @@ export class BoardEngine {
     const dir = this.config().plansDir;
     if (!dir) return null;
     try {
-      const tag = this.tracker().planTag(key);
-      const file = (await readdir(dir)).filter((name) => name.endsWith(".md") && name.includes(tag)).sort().at(-1);
+      const tracker = this.tracker();
+      const file = (await readdir(dir)).filter((name) => name.endsWith(".md") && tracker.matchesPlanFile(key, name)).sort().at(-1);
       if (!file) return null;
       const path = join(dir, file);
       return { path, modifiedAt: (await stat(path)).mtimeMs };

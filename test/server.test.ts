@@ -552,6 +552,45 @@ describe("GitHub issues", () => {
     expect(detail.draftPlan).toMatchObject({ path: file });
   });
 
+  it("links a plan file only to the repo it names", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pb-plans-"));
+    const own = join(dir, "2026-11-30-api-12-routes.md");
+    const other = join(dir, "2026-12-01-accounts-api-12-avatars.md");
+    writeFileSync(own, "# Routes");
+    writeFileSync(other, "# Avatars");
+    const { harness } = await gitHubBoard({
+      board: { plansDir: dir },
+      world: { children: { [ORCH]: [thread("thr_lead1", ORCH, "#12 avatar uploads"), thread("thr_lead4", ORCH, "api#12 routes")] } },
+    });
+    const draft = async (key: string) =>
+      ((await harness.behavior.callRpc("board.ticket", { boardId: 1, key })) as { detail: TicketDetail }).detail.draftPlan;
+    expect(await draft("api#12")).toMatchObject({ path: own });
+    expect(await draft("accounts-api#12")).toMatchObject({ path: other });
+  });
+
+  it("never puts a dot repo or an odd owner into a gh path", async () => {
+    const dots = await gitHubBoard({
+      world: { children: { [ORCH]: [thread("thr_lead1", ORCH, "..#12 escape"), thread("thr_lead4", ORCH, ".hidden#3 x")] } },
+    });
+    const board = (await dots.harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets).toEqual([]);
+    expect(dots.ghCalls).toEqual([]);
+
+    const owner = await gitHubBoard({ board: { githubOwner: "acme/../x" } });
+    expect(owner.ghCalls.filter((path) => path.includes("/issues/"))).toEqual([]);
+  });
+
+  it("warns when the project remotes cannot be read", async () => {
+    const { harness, world } = await gitHubBoard();
+    let calls = 0;
+    // A sweep reads projects for their names, then the tracker reads them for remotes; only that second read fails.
+    world.beforeProjects = async () => {
+      if (calls++ % 2 === 1) throw new Error("projects unavailable");
+    };
+    const board = (await harness.behavior.callRpc("board.refresh", { boardId: 1 })) as Board;
+    expect(board.sweepError).toContain("GitHub issues unavailable: projects unavailable");
+  });
+
   it("shows the issue's description, blocks and related", async () => {
     const { harness } = await gitHubBoard({
       github: github({
