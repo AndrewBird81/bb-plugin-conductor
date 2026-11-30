@@ -1,114 +1,9 @@
-// Reads from other installed plugins over their RPC. Neither contract is
+// Reads Code Review Workspace over its RPC. Its contract is not
 // published, so parse only the fields we use and treat any failure as
 // "no data" rather than failing the board.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { TrackerIssue, Review, ReviewState } from "./contract";
-
-export interface LinearBinding {
-  issueId: string;
-  identifier: string;
-  title: string;
-  stateName: string | null;
-  /** Linear's workflow state type, e.g. completed. */
-  stateType: string | null;
-  url: string | null;
-}
-
-const bindingsSchema = z.object({
-  threads: z.record(
-    z.string(),
-    z.object({
-      binding: z
-        .object({
-          issueId: z.string(),
-          identifier: z.string(),
-          title: z.string(),
-          stateName: z.string().nullable().catch(null),
-          tone: z.string().nullable().optional().catch(null),
-          url: z.string().nullable().catch(null),
-        })
-        .nullable()
-        .catch(null),
-    }),
-  ),
-});
-
-// The linear plugin caps one call; it leaves out ids past its cap.
-const LINEAR_BATCH = 100;
-
-export async function linearBindings(
-  bb: BbPluginApi,
-  threadIds: string[],
-): Promise<Map<string, LinearBinding>> {
-  const out = new Map<string, LinearBinding>();
-  for (let i = 0; i < threadIds.length; i += LINEAR_BATCH) {
-    const batch = threadIds.slice(i, i + LINEAR_BATCH);
-    const result = await bb.sdk.plugins.callRpc({
-      pluginId: "linear",
-      method: "threadIssues",
-      input: { threadIds: batch },
-      outputSchema: bindingsSchema,
-    });
-    for (const [threadId, row] of Object.entries(result.threads)) {
-      if (row.binding) {
-        const { tone, ...binding } = row.binding;
-        out.set(threadId, { ...binding, stateType: tone ?? null });
-      }
-    }
-  }
-  return out;
-}
-
-const relationSchema = z
-  .array(z.object({ identifier: z.string(), title: z.string() }))
-  .catch([]);
-
-const issueSchema = z.object({
-  result: z.object({
-    detail: z
-      .object({
-        identifier: z.string(),
-        title: z.string(),
-        url: z.string().nullable().catch(null),
-        stateName: z.string().nullable().catch(null),
-        description: z.string().nullable().catch(null),
-        relations: z
-          .object({ blocks: relationSchema, related: relationSchema })
-          .catch({ blocks: [], related: [] }),
-      })
-      .nullable()
-      .catch(null),
-  }),
-});
-
-export async function linearIssue(
-  bb: BbPluginApi,
-  issueId: string,
-): Promise<TrackerIssue | null> {
-  try {
-    const { result } = await bb.sdk.plugins.callRpc({
-      pluginId: "linear",
-      method: "issue",
-      input: { id: issueId },
-      outputSchema: issueSchema,
-    });
-    const detail = result.detail;
-    if (!detail) return null;
-    return {
-      identifier: detail.identifier,
-      title: detail.title,
-      url: detail.url,
-      stateName: detail.stateName,
-      description: detail.description,
-      blocks: detail.relations.blocks.map(({ identifier, title }) => ({ identifier, title })),
-      related: detail.relations.related.map(({ identifier, title }) => ({ identifier, title })),
-    };
-  } catch (error) {
-    bb.log.warn(`linear issue ${issueId}: ${String(error)}`);
-    return null;
-  }
-}
+import type { Review, ReviewState } from "./contract";
 
 const sentSchema = z.object({ at: z.number() }).passthrough().nullable().optional().catch(null);
 
@@ -147,50 +42,6 @@ export function reviewState(review: z.infer<typeof reviewSchema>): ReviewState {
 
 // Rows are parsed one by one so one odd review cannot hide the rest.
 const reviewsSchema = z.object({ reviews: z.array(z.unknown()) });
-
-const resolvedSchema = z.object({
-  issues: z.array(
-    z.object({
-      id: z.string().catch(""),
-      identifier: z.string(),
-      title: z.string(),
-      stateName: z.string().nullable().catch(null),
-      tone: z.string().nullable().optional().catch(null),
-      url: z.string().nullable().optional().catch(null),
-    }),
-  ),
-});
-
-/** Looks up ticket keys the thread's Linear team can see; unknown keys are left out. */
-export async function linearResolve(
-  bb: BbPluginApi,
-  identifiers: string[],
-  threadId: string,
-): Promise<Map<string, LinearBinding>> {
-  const out = new Map<string, LinearBinding>();
-  if (identifiers.length === 0) return out;
-  try {
-    const { issues } = await bb.sdk.plugins.callRpc({
-      pluginId: "linear",
-      method: "resolveIdentifiers",
-      input: { identifiers, threadId },
-      outputSchema: resolvedSchema,
-    });
-    for (const issue of issues) {
-      out.set(issue.identifier, {
-        issueId: issue.id,
-        identifier: issue.identifier,
-        title: issue.title,
-        stateName: issue.stateName,
-        stateType: issue.tone ?? null,
-        url: issue.url ?? null,
-      });
-    }
-  } catch (error) {
-    bb.log.warn(`linear resolveIdentifiers: ${String(error)}`);
-  }
-  return out;
-}
 
 /** Code Review Workspace reviews opened from any of these threads. */
 export async function reviewsForThreads(

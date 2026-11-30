@@ -27,7 +27,6 @@ const exportSchema = z.object({
   tables: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))),
 });
 
-/** Columns of the Phase Board tables that Conductor keeps, per table. */
 /** Phase Board exports predate the tracker rename and still name these columns linear_*. */
 const LEGACY_COLUMNS: Record<string, string> = {
   linear_url: "tracker_url",
@@ -36,6 +35,7 @@ const LEGACY_COLUMNS: Record<string, string> = {
   linear_state_type: "tracker_state_type",
 };
 
+/** Columns of the Phase Board tables that Conductor keeps, per table. */
 const IMPORT_COLUMNS: Record<TableName, string[]> = {
   tickets: [
     "key", "title", "repo", "project_id", "tracker_url", "tracker_issue_id", "tracker_state", "lead_thread_id",
@@ -67,7 +67,7 @@ export class Conductor {
   constructor(
     private readonly bb: BbPluginApi,
     private readonly store: Store,
-    gh: Gh = runGh,
+    private readonly gh: Gh = runGh,
   ) {
     this.landings = new Landings(gh, (message) => bb.log.warn(message));
   }
@@ -98,6 +98,7 @@ export class Conductor {
         () => this.integrations,
         () => this.changed(),
         this.landings,
+        this.gh,
       );
       this.engines.set(boardId, engine);
     }
@@ -284,11 +285,13 @@ export class Conductor {
   }
 
   tellUnblocked(boardId: number, key: string): Promise<Ticket> {
-    return this.engine(boardId).tellUnblocked(key.trim().toUpperCase());
+    const engine = this.engine(boardId);
+    return engine.tellUnblocked(engine.tracker().normalizeKey(key));
   }
 
   unarchive(boardId: number, key: string): Promise<Ticket> {
-    return this.engine(boardId).unarchive(key.trim().toUpperCase());
+    const engine = this.engine(boardId);
+    return engine.unarchive(engine.tracker().normalizeKey(key));
   }
 
   planRounds(boardId: number, key: string): PlanRound[] {

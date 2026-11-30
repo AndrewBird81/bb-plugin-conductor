@@ -1,45 +1,34 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Role } from "./contract";
-import { linearBindings, type LinearBinding } from "./peers";
 import type { BoardStore, DiscoveredTicket } from "./store";
+import type { IssueTracker } from "./trackers";
 
 export interface DiscoveryResult {
   tickets: number;
-  /** Tickets whose Linear state came from a thread binding this sweep. */
+  /** Tickets whose tracker state came from a thread binding this sweep. */
   bound: Set<string>;
-  /** Set when Linear could not be read; tickets then come from titles. */
+  /** Set when the tracker could not be read; tickets then come from titles. */
   warning: string | null;
 }
 
 /**
  * Tickets are the orchestrator's direct children (the leads); a lead's own
  * children are that ticket's implementers. The ticket key comes from the
- * linear plugin's binding, else from the lead's title.
+ * tracker's binding, else from the lead's title.
  */
 export async function discoverTickets(
   bb: BbPluginApi,
   store: BoardStore,
   orchestratorThreadId: string,
   ticketPattern: RegExp,
-  available: { linear: boolean },
+  tracker: IssueTracker,
 ): Promise<DiscoveryResult> {
   const leads = (
     await bb.sdk.threads.list({ parentThreadId: orchestratorThreadId, limit: 200 })
   ).sort((a, b) => a.createdAt - b.createdAt);
   if (leads.length === 0) return { tickets: 0, bound: new Set(), warning: null };
 
-  let bindings = new Map<string, LinearBinding>();
-  let warning: string | null = null;
-  if (available.linear) {
-    try {
-      bindings = await linearBindings(
-        bb,
-        leads.map((lead) => lead.id),
-      );
-    } catch (error) {
-      warning = `Linear bindings unavailable: ${String(error)}`;
-    }
-  }
+  const bindings = await tracker.bindings(leads.map((lead) => lead.id));
 
   const projectNames = new Map(
     (await bb.sdk.projects.list()).map((project) => [project.id, project.name]),
@@ -49,7 +38,10 @@ export async function discoverTickets(
 
   for (const lead of leads) {
     const binding = bindings.get(lead.id);
-    const key = binding?.identifier ?? lead.title?.match(ticketPattern)?.[0] ?? null;
+    const matched = lead.title?.match(ticketPattern)?.[0];
+    const key =
+      binding?.key ??
+      (matched ? await tracker.canonicalKey(matched, { threadId: lead.id, projectId: lead.projectId }) : null);
     if (key === null) continue;
 
     const environment = lead.environmentId
@@ -61,7 +53,7 @@ export async function discoverTickets(
 
     const found: DiscoveredTicket = {
       key,
-      title: binding?.title ?? stripKey(lead.title ?? key, key),
+      title: binding?.title ?? stripKey(lead.title ?? key, matched ?? key),
       repo: projectNames.get(lead.projectId) ?? null,
       projectId: lead.projectId,
       trackerUrl: binding?.url ?? null,
@@ -83,7 +75,7 @@ export async function discoverTickets(
   }
 
   await writeThreadMetadata(bb, roles);
-  return { tickets: count, bound: new Set([...bindings.values()].map((b) => b.identifier)), warning };
+  return { tickets: count, bound: new Set([...bindings.values()].map((b) => b.key)), warning: tracker.warning };
 }
 
 /** Writes `{boardId, ticketKey, role}` only where it changed, so a sweep is cheap. */

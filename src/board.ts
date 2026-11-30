@@ -21,12 +21,13 @@ import {
 } from "./contract";
 import { ticketBlocker, workspaceBlocker } from "./archive";
 import { discoverTickets } from "./discovery";
-import type { Landings } from "./github";
+import type { Gh, Landings } from "./github";
 import { compileRegex, DEFAULT_TICKET_PATTERN, milestoneFor, type BoardOptions } from "./options";
-import { linearIssue, linearResolve, reviewsForThreads } from "./peers";
+import { reviewsForThreads } from "./peers";
 import { checkPlanPath, PLAN_MAX_BYTES } from "./plans";
 import { decideStage } from "./stages";
 import type { BoardStore, NewDecision } from "./store";
+import { trackerFor, type IssueTracker } from "./trackers";
 
 export class NotTicketThreadError extends Error {
   constructor(threadId: string) {
@@ -70,6 +71,7 @@ export class BoardEngine {
     private readonly integrations: () => Integrations,
     private readonly onChange: () => void,
     private readonly landings: Landings,
+    private readonly gh: Gh,
   ) {}
 
   get boardId(): number {
@@ -86,7 +88,15 @@ export class BoardEngine {
     };
   }
 
-  trackerChanged(): void {}
+  /** Built from the current options on each use, so a settings change applies on the next call. */
+  tracker(): IssueTracker {
+    return trackerFor(this.config().options, { bb: this.bb, gh: this.gh, integrations: this.integrations });
+  }
+
+  /** Issue data from the old tracker would be wrong for the new one. */
+  trackerChanged(): void {
+    this.store.clearTrackerFields();
+  }
 
   /** Runs one discovery and facts sweep; concurrent callers share it. */
   sweep(): Promise<void> {
@@ -99,17 +109,16 @@ export class BoardEngine {
   private async runSweep(): Promise<void> {
     const { orchestratorThreadId, ticketPattern } = this.config();
     const root = this.store.root;
+    const tracker = this.tracker();
     try {
-      const result = await discoverTickets(this.bb, this.store, orchestratorThreadId, ticketPattern, {
-        linear: this.integrations().linear,
-      });
-      if (this.integrations().linear) await this.refreshLinearStates(result.bound);
+      const result = await discoverTickets(this.bb, this.store, orchestratorThreadId, ticketPattern, tracker);
+      await this.refreshTrackerStates(tracker, result.bound);
       await this.refreshFacts();
       this.trackDone();
       await this.tellUnblockedAgents();
       this.syncArchives();
       await this.archiveDone();
-      root.setSweep(this.boardId, result.warning);
+      root.setSweep(this.boardId, result.warning ?? tracker.warning);
     } catch (error) {
       this.bb.log.warn(`sweep board ${this.boardId}: ${String(error)}`);
       root.setSweep(this.boardId, String(error).slice(0, 500));
@@ -145,16 +154,19 @@ export class BoardEngine {
     await this.refreshLandings(this.store.listTickets());
   }
 
-  /** Tickets without a thread binding of their own, looked up by key in their lead's Linear scope. */
-  private async refreshLinearStates(bound: Set<string>): Promise<void> {
-    const byLead = new Map<string, string[]>();
+  /** Tickets without a thread binding of their own, looked up by key in their lead's tracker scope. */
+  private async refreshTrackerStates(tracker: IssueTracker, bound: Set<string>): Promise<void> {
+    const byLead = new Map<string, { projectId: string | null; keys: string[] }>();
     for (const t of this.store.listTickets()) {
-      if (!bound.has(t.key)) byLead.set(t.leadThreadId, [...(byLead.get(t.leadThreadId) ?? []), t.key]);
+      if (bound.has(t.key)) continue;
+      const group = byLead.get(t.leadThreadId) ?? { projectId: t.projectId, keys: [] };
+      group.keys.push(t.key);
+      byLead.set(t.leadThreadId, group);
     }
-    for (const [lead, keys] of byLead) {
+    for (const [threadId, { projectId, keys }] of byLead) {
       for (let i = 0; i < keys.length; i += 24) {
-        for (const issue of (await linearResolve(this.bb, keys.slice(i, i + 24), lead)).values()) {
-          this.store.setTrackerState(issue.identifier, issue.stateName, issue.stateType);
+        for (const issue of (await tracker.resolve(keys.slice(i, i + 24), { threadId, projectId })).values()) {
+          this.store.setTrackerState(issue.key, issue.stateName, issue.stateType);
         }
       }
     }
@@ -199,11 +211,11 @@ export class BoardEngine {
 
   /** Assigns each review round to one ticket of the thread that opened it. */
   private assignReviews(reviews: Review[]): WaitingReview[] {
+    const tracker = this.tracker();
     return reviews.flatMap((review) => {
-        const links = this.store.threadTickets(review.threadId);
-        if (links.length === 0) return [];
-        const ref = (review.gitRef ?? "").toLowerCase();
-        const named = links.find((link) => ref.includes(link.ticketKey.toLowerCase()));
+      const links = this.store.threadTickets(review.threadId);
+      if (links.length === 0) return [];
+      const named = links.find((link) => tracker.matchesBranch(link.ticketKey, review.gitRef ?? ""));
       return [{ ...review, ticketKey: (named ?? links[0]!).ticketKey }];
     });
   }
@@ -224,7 +236,7 @@ export class BoardEngine {
     const dir = this.config().plansDir;
     if (!dir) return null;
     try {
-      const tag = `-${key.toLowerCase().replace(/-/g, "")}-`;
+      const tag = this.tracker().planTag(key);
       const file = (await readdir(dir)).filter((name) => name.endsWith(".md") && name.includes(tag)).sort().at(-1);
       if (!file) return null;
       const path = join(dir, file);
@@ -421,13 +433,14 @@ export class BoardEngine {
 
   /** Records when tickets become Done, with a history entry for an inferred Done. */
   private trackDone(tickets = this.store.listTickets()): void {
+    const { label } = this.tracker();
     for (const stored of tickets) {
       const ticket = this.withStage(stored);
       const why =
         ticket.stageSource === "reported"
           ? null
           : ticket.trackerStateType === "completed"
-            ? "Linear has it completed"
+            ? `${label} has it completed`
             : "Its PRs reached the default branch";
       this.store.setDone(ticket.key, ticket.stage === "done", why);
     }
@@ -663,7 +676,7 @@ export class BoardEngine {
     if (!stored) return null;
     const issueId = this.store.trackerIssueId(key);
     const [issue, reviews, draftPlan] = await Promise.all([
-      issueId && this.integrations().linear ? linearIssue(this.bb, issueId) : Promise.resolve(null),
+      issueId ? this.tracker().issue(issueId) : Promise.resolve(null),
       this.integrations().codeReview ? reviewsForThreads(this.bb, this.store.threadIds(key)) : Promise.resolve([]),
       this.draftPlan(key),
     ]);
@@ -703,22 +716,22 @@ export class BoardEngine {
     }
     if (links.length === 0) throw new NotTicketThreadError(threadId);
     if (!key) return links[0]!.ticketKey;
-    const wanted = key.trim().toUpperCase();
-    if (links.some((link) => link.ticketKey === wanted)) return wanted;
-    if (!this.config().ticketPattern.test(wanted)) {
+    const tracker = this.tracker();
+    const ctx = { threadId, projectId: this.store.getTicket(links[0]!.ticketKey)?.projectId ?? null };
+    const wanted = await tracker.canonicalKey(key, ctx);
+    if (wanted !== null && links.some((link) => link.ticketKey === wanted)) return wanted;
+    if (wanted === null || !this.config().ticketPattern.test(wanted)) {
       throw new Error(`"${key}" does not look like a ticket key.`);
     }
-    const linear = this.integrations().linear
-      ? (await linearResolve(this.bb, [wanted], threadId)).get(wanted)
-      : undefined;
+    const issue = (await tracker.resolve([wanted], ctx)).get(wanted);
     this.store.linkTicket({
       key: wanted,
       threadId,
-      title: linear?.title ?? null,
-      trackerUrl: linear?.url ?? null,
-      trackerIssueId: linear?.issueId || null,
-      trackerState: linear?.stateName ?? null,
-      trackerStateType: linear?.stateType ?? null,
+      title: issue?.title ?? null,
+      trackerUrl: issue?.url ?? null,
+      trackerIssueId: issue?.issueId ?? null,
+      trackerState: issue?.stateName ?? null,
+      trackerStateType: issue?.stateType ?? null,
     });
     return wanted;
   }
@@ -745,7 +758,7 @@ export class BoardEngine {
     if (threadId) {
       ticketKey = await this.ticketFor(threadId, key);
     } else {
-      ticketKey = (key ?? "").trim().toUpperCase();
+      ticketKey = this.tracker().normalizeKey(key ?? "");
       if (!this.store.getTicket(ticketKey)) throw new Error(`No ticket ${ticketKey} on the board.`);
     }
     const round = this.closeOpenRound(ticketKey, threadId, note);
@@ -785,7 +798,7 @@ export class BoardEngine {
     if (threadId) {
       ticketKey = await this.ticketFor(threadId, input.ticket);
     } else {
-      ticketKey = (input.ticket ?? "").trim().toUpperCase();
+      ticketKey = this.tracker().normalizeKey(input.ticket ?? "");
       if (!this.store.getTicket(ticketKey)) {
         throw new Error(`No ticket ${ticketKey} on the board; pass the thread it is worked in.`);
       }
@@ -793,7 +806,8 @@ export class BoardEngine {
     if (input.stage === "blocked" && !input.blockedBy?.length && !input.note) {
       throw new Error("Report blocked with blockedBy (the ticket keys you wait on) or a note saying what you wait on.");
     }
-    const blockedBy = [...new Set((input.blockedBy ?? []).map((k) => k.trim().toUpperCase()).filter(Boolean))].slice(0, 5);
+    const tracker = this.tracker();
+    const blockedBy = [...new Set((input.blockedBy ?? []).map((k) => tracker.normalizeKey(k)).filter(Boolean))].slice(0, 5);
     this.store.reportStage({ ...input, blockedBy, ticketKey, threadId });
     await this.refreshReviews();
     this.trackDone([this.store.getTicket(ticketKey)!]);

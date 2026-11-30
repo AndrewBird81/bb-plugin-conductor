@@ -372,6 +372,15 @@ describe("ticket discovery", () => {
     expect(await pattern()).toBe("ABC-\\d+");
   });
 
+  it("clears issue data when the board switches tracker, keeping its tickets", async () => {
+    const { harness } = await setup();
+    const abc101 = async () =>
+      ((await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board).tickets.find((t) => t.key === "ABC-101");
+    expect((await abc101())?.trackerUrl).toBe("https://linear.app/acme/issue/ABC-101");
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { issueTracker: "github" } });
+    expect(await abc101()).toMatchObject({ key: "ABC-101", trackerUrl: null });
+  });
+
   it("defaults a new board to GitHub when the Linear plugin is not running", async () => {
     const optionsOf = async (peers: string[]) => {
       const { harness } = await setup({ peers, noBoard: true });
