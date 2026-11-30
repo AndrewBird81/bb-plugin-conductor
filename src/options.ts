@@ -3,6 +3,16 @@ import { z } from "zod";
 /** Ticket keys like ABC-123, as Linear and Jira write them. */
 export const DEFAULT_TICKET_PATTERN = "[A-Z][A-Z0-9]+-\\d+";
 
+/** `repo#12`, the way GitHub issues are keyed on the board. */
+export const GITHUB_TICKET_PATTERN = "(?:[\\w.-]+)?#\\d+";
+
+export const TRACKER_IDS = ["linear", "github"] as const;
+export type TrackerId = (typeof TRACKER_IDS)[number];
+
+export function defaultTicketPattern(tracker: TrackerId): string {
+  return tracker === "github" ? GITHUB_TICKET_PATTERN : DEFAULT_TICKET_PATTERN;
+}
+
 export const RULE_IDS = [
   "askDecisions",
   "reportStages",
@@ -36,6 +46,7 @@ const rulesSchema = z
 
 /** A board's own settings. Every field has a default, so `{}` is a valid board. */
 export const boardOptionsSchema = z.object({
+  issueTracker: z.enum(TRACKER_IDS).default("linear"),
   ticketPattern: z.string().max(200).default(DEFAULT_TICKET_PATTERN),
   /** Regex on the base branch; empty turns milestones off. */
   milestonePattern: z.string().max(200).default(""),
@@ -59,16 +70,26 @@ export const boardOptionsSchema = z.object({
 });
 export type BoardOptions = z.infer<typeof boardOptionsSchema>;
 
+const { rules: _rules, ...optionFields } = boardOptionsSchema.shape;
+/** Without their defaults, so a field left out of a patch stays as it is. */
+const patchFields = Object.fromEntries(
+  Object.entries(optionFields).map(([key, field]) => [key, (field as z.ZodDefault<z.ZodType>).removeDefault().optional()]),
+) as { [K in keyof typeof optionFields]: z.ZodOptional<ReturnType<(typeof optionFields)[K]["removeDefault"]>> };
+
 /** Settings changes from the page or CLI: any subset, rules merged one by one. */
-export const boardOptionsPatchSchema = boardOptionsSchema
-  .omit({ rules: true })
-  .partial()
+export const boardOptionsPatchSchema = z
+  .object(patchFields)
   .extend({ rules: z.object(Object.fromEntries(RULE_IDS.map((id) => [id, z.boolean()]))).partial().optional() });
 export type BoardOptionsPatch = z.infer<typeof boardOptionsPatchSchema>;
 
 export function applyOptionsPatch(current: BoardOptions, patch: BoardOptionsPatch): BoardOptions {
   const { rules, ...rest } = patch;
-  return boardOptionsSchema.parse({ ...current, ...rest, rules: { ...current.rules, ...rules } });
+  const next = { ...current, ...rest, rules: { ...current.rules, ...rules } };
+  const swapped = rest.issueTracker !== undefined && rest.issueTracker !== current.issueTracker;
+  if (swapped && rest.ticketPattern === undefined && current.ticketPattern === defaultTicketPattern(current.issueTracker)) {
+    next.ticketPattern = defaultTicketPattern(next.issueTracker);
+  }
+  return boardOptionsSchema.parse(next);
 }
 
 export function compileRegex(source: string, fallback: string): RegExp {
@@ -177,6 +198,10 @@ export function agentInstructions(
     if (!options.rules[rule.id]) continue;
     if (rule.needs === "code-review-workspace" && !available.codeReview) continue;
     lines.push(`- ${rule.text(options.userName)}`);
+  }
+  if (options.issueTracker === "github") {
+    const number = ticket.key.split("#")[1];
+    if (number) lines.push(`- Start every branch you create for this ticket with its issue number, e.g. \`${number}-short-name\`.`);
   }
   const extra = options.extraRules.trim();
   if (extra) {

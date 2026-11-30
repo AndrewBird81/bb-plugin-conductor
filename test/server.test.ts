@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import plugin, { ASK_TOOL, LEGACY_TOOLS, REPORT_TOOL, SETUP_SKILL, SKILL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL } from "../server";
 import type { Board, Decision, PlanMark, PlanRound, Ticket, TicketDetail } from "../src/contract";
+import { agentInstructions, boardOptionsSchema, type BoardOptions } from "../src/options";
 
 const ORCH = "thr_orch";
 
@@ -356,8 +357,31 @@ describe("ticket discovery", () => {
     expect(board.tickets.find((t) => t.key === "ABC-102")!.milestone).toBe("M4");
   });
 
+  it("switches the ticket pattern with the tracker unless it was customised", async () => {
+    const { harness } = await setup();
+    const pattern = async () =>
+      ((await harness.behavior.callRpc("boards.list", null)) as { boards: { options: BoardOptions }[] }).boards[0]!.options.ticketPattern;
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { issueTracker: "github" } });
+    expect(await pattern()).toBe("(?:[\\w.-]+)?#\\d+");
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { issueTracker: "linear" } });
+    expect(await pattern()).toBe("[A-Z][A-Z0-9]+-\\d+");
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { ticketPattern: "ABC-\\d+" } });
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { issueTracker: "github" } });
+    expect(await pattern()).toBe("ABC-\\d+");
+  });
+
+  it("defaults a new board to GitHub when the Linear plugin is not running", async () => {
+    const optionsOf = async (peers: string[]) => {
+      const { harness } = await setup({ peers, noBoard: true });
+      await harness.behavior.callRpc("boards.create", { threadId: ORCH });
+      return ((await harness.behavior.callRpc("boards.list", null)) as { boards: { options: BoardOptions }[] }).boards[0]!.options;
+    };
+    expect(await optionsOf([])).toMatchObject({ issueTracker: "github", ticketPattern: "(?:[\\w.-]+)?#\\d+" });
+    expect(await optionsOf(["linear"])).toMatchObject({ issueTracker: "linear", ticketPattern: "[A-Z][A-Z0-9]+-\\d+" });
+  });
+
   it("works without the Linear and Code Review Workspace plugins", async () => {
-    const { harness } = await setup({ peers: [] });
+    const { harness } = await setup({ peers: [], board: { issueTracker: "linear" } });
     const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
     expect(board.integrations).toEqual({ linear: false, codeReview: false });
     expect(board.sweepError).toBeNull();
@@ -1194,6 +1218,15 @@ describe("agent configuration", () => {
     expect(config.instructions).not.toContain("conductor_ask_decision");
     expect(config.instructions).toContain("stacked PRs by layer");
     expect(config.instructions).toContain("Rules Sam set for this board (board configuration, quoted):\n> Never deploy.\n> Ask before merging.");
+  });
+
+  it("tells agents on a GitHub board to start branches with the issue number", () => {
+    const options = (issueTracker: "linear" | "github") => boardOptionsSchema.parse({ issueTracker });
+    const available = { codeReview: false };
+    const github = agentInstructions({ name: "B", options: options("github") }, { key: "web#12", role: "lead" }, available);
+    expect(github).toContain("`12-short-name`");
+    const linear = agentInstructions({ name: "B", options: options("linear") }, { key: "ABC-101", role: "lead" }, available);
+    expect(linear).not.toContain("Start every branch");
   });
 
   it("never mentions a person unless the board names one", async () => {

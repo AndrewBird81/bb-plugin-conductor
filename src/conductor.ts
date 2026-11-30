@@ -15,7 +15,7 @@ import {
 } from "./contract";
 import { deliver } from "./decisions";
 import { Landings, runGh, type Gh } from "./github";
-import { applyOptionsPatch, boardOptionsSchema, DEFAULT_TICKET_PATTERN, type BoardOptionsPatch } from "./options";
+import { applyOptionsPatch, boardOptionsSchema, DEFAULT_TICKET_PATTERN, defaultTicketPattern, type BoardOptionsPatch, type TrackerId } from "./options";
 import { planDiff, planFeedbackMessage } from "./plans";
 import type { NewDecision, Store, TableName } from "./store";
 
@@ -118,10 +118,12 @@ export class Conductor {
     if (existing) throw new Error(`Thread ${input.threadId} already runs board ${existing.id} (${existing.name}).`);
     const thread = await this.bb.sdk.threads.get({ threadId: input.threadId });
     const title = (thread as { title?: string | null }).title;
+    await this.refreshIntegrations();
+    const issueTracker: TrackerId = this.integrations.linear ? "linear" : "github";
     const board = this.store.createBoard({
       name: input.name ?? title ?? `Board ${this.store.listBoards().length + 1}`,
       orchestratorThreadId: input.threadId,
-      options: boardOptionsSchema.parse({}),
+      options: boardOptionsSchema.parse({ issueTracker, ticketPattern: defaultTicketPattern(issueTracker) }),
     });
     await this.engine(board.id).sweep();
     this.changed();
@@ -145,11 +147,9 @@ export class Conductor {
   ): Promise<BoardSummary> {
     const current = this.store.getBoard(boardId);
     if (!current) throw new Error(`No board ${boardId}.`);
-    this.store.updateBoard(boardId, {
-      name: patch.name,
-      orchestratorThreadId: patch.orchestratorThreadId,
-      options: patch.options ? applyOptionsPatch(current.options, patch.options) : undefined,
-    });
+    const options = patch.options ? applyOptionsPatch(current.options, patch.options) : undefined;
+    this.store.updateBoard(boardId, { name: patch.name, orchestratorThreadId: patch.orchestratorThreadId, options });
+    if (options && options.issueTracker !== current.options.issueTracker) this.engine(boardId).trackerChanged();
     await this.engine(boardId).sweep();
     this.changed();
     return this.engine(boardId).summary();

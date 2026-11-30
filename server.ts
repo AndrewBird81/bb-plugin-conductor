@@ -16,7 +16,7 @@ import {
 } from "./src/contract";
 import { askedNotice } from "./src/decisions";
 import { planPrefix } from "./src/plans";
-import { agentInstructions, RULE_IDS, type BoardOptionsPatch } from "./src/options";
+import { agentInstructions, RULE_IDS, TRACKER_IDS, type BoardOptionsPatch } from "./src/options";
 import type { Gh } from "./src/github";
 import { MIGRATIONS, Store } from "./src/store";
 
@@ -86,6 +86,7 @@ const metadataSchema = z.object({ boardId: z.number().int(), ticketKey: z.string
 
 /** CLI flag → board option, for `bb conductor board set`. */
 const OPTION_FLAGS = {
+  "issue-tracker": "issueTracker",
   "ticket-pattern": "ticketPattern",
   "milestone-pattern": "milestonePattern",
   "milestone-label": "milestoneLabel",
@@ -555,6 +556,7 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
           positionals: [{ name: "id", description: "Board id", required: true }],
           options: {
             name: { type: "string", description: "New board name" },
+            "issue-tracker": { type: "enum", values: [...TRACKER_IDS], description: "Where tickets live: linear or github" },
             "ticket-pattern": { type: "string", description: "Regex for ticket keys in thread titles" },
             "milestone-pattern": { type: "string", description: "Regex on the base branch; empty turns milestones off" },
             "milestone-label": { type: "string", description: "Label made from the match, e.g. M$1" },

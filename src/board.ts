@@ -86,6 +86,8 @@ export class BoardEngine {
     };
   }
 
+  trackerChanged(): void {}
+
   /** Runs one discovery and facts sweep; concurrent callers share it. */
   sweep(): Promise<void> {
     this.sweeping ??= this.runSweep().finally(() => {
