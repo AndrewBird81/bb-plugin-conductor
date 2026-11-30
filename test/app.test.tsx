@@ -371,6 +371,39 @@ describe("Linear and open PRs", () => {
   });
 });
 
+describe("GitHub boards", () => {
+  const githubSummary: BoardSummary = { ...summary, options: boardOptionsSchema.parse({ issueTracker: "github" }) };
+
+  it("names GitHub when it says Done while PRs are still open", async () => {
+    const closedEarly: Board = {
+      ...board,
+      board: githubSummary,
+      tickets: [ticket, { ...drafted, trackerStateType: "completed", trackerState: "Closed" }],
+    };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1" }, { rpc: rpc([decision], [githubSummary], closedEarly) });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Accept avatar uploads on sign-up");
+    expect(slot.getByRole("region", { name: "In review" }).textContent).toContain("GitHub says Done; 2 PRs still open.");
+  });
+
+  it("offers the issue tracker in settings", async () => {
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1/settings" }, { rpc: rpc() });
+    cleanup = () => slot.lifecycle.unmount();
+    const select = (await slot.findByRole("combobox", { name: "Issue tracker" })) as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual(["Linear", "GitHub Issues"]);
+    fireEvent.change(select, { target: { value: "github" } });
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual(
+        expect.objectContaining({
+          method: "boards.update",
+          input: expect.objectContaining({ options: expect.objectContaining({ issueTracker: "github" }) }),
+        }),
+      ),
+    );
+  });
+});
+
 describe("blocked tickets", () => {
   const blocked: Ticket = {
     ...drafted,

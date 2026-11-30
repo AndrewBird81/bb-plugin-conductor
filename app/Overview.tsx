@@ -19,6 +19,7 @@ import {
   useOpenTicket,
   useOtherChildren,
   usePresence,
+  useTrackerLabel,
   type Presence,
 } from "./hooks";
 
@@ -533,6 +534,7 @@ function PlanWaitingCard({ round }: { round: PlanRound }) {
 }
 
 function CardNote({ ticket }: { ticket: Ticket }) {
+  const tracker = useTrackerLabel(ticket.boardId);
   if (ticket.stage === "blocked") return <BlockedNote ticket={ticket} />;
   if (ticket.openReview?.state === "with-agent") {
     return <p className="text-[12.5px] text-muted-foreground">Your review comments are with the agent.</p>;
@@ -557,7 +559,7 @@ function CardNote({ ticket }: { ticket: Ticket }) {
   if (ticket.stage === "in-review" && merged > 0) parts.push(`${merged} of ${pushed} merged.`);
   const open = ticket.prs.filter((pr) => pr.state !== "merged" && pr.state !== "closed").length;
   if (ticket.trackerStateType === "completed" && ticket.stage !== "done" && open > 0) {
-    parts.push(`Linear says Done; ${open} PR${open === 1 ? "" : "s"} still open.`);
+    parts.push(`${tracker} says Done; ${open} PR${open === 1 ? "" : "s"} still open.`);
   }
   if (ticket.stageNote) parts.push(ticket.stageNote);
   if (parts.length === 0) return null;

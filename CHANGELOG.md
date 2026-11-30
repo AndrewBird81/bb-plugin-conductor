@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Each board has an Issue tracker setting: Linear (default) or GitHub Issues. Switching keeps the tickets and clears their issue data.
+- On GitHub boards, keys look like `repo#12`, branches start with the issue number, and the board reads state through `gh` on the bb server.
+- Cards, the ticket page and the thread row name the board's tracker; "GitHub says Done; N PRs still open" on GitHub boards.
+- Changing the tracker in Settings swaps the ticket key pattern to the new tracker's default unless you customised it.
+
 ## 0.5.3
 
 - A plan reaches you only when the agent submits it with `conductor_submit_plan`, which also refuses while the ticket has open decisions. A plan file in the plans folder no longer opens a round on its own; the ticket page shows it as an unsubmitted draft.

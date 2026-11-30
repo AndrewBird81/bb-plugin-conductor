@@ -9,6 +9,8 @@ export const GITHUB_TICKET_PATTERN = "(?:[\\w.-]+)?#\\d+";
 export const TRACKER_IDS = ["linear", "github"] as const;
 export type TrackerId = (typeof TRACKER_IDS)[number];
 
+export const TRACKER_LABELS: Record<TrackerId, string> = { linear: "Linear", github: "GitHub" };
+
 export function defaultTicketPattern(tracker: TrackerId): string {
   return tracker === "github" ? GITHUB_TICKET_PATTERN : DEFAULT_TICKET_PATTERN;
 }
@@ -85,8 +87,8 @@ export type BoardOptionsPatch = z.infer<typeof boardOptionsPatchSchema>;
 export function applyOptionsPatch(current: BoardOptions, patch: BoardOptionsPatch): BoardOptions {
   const { rules, ...rest } = patch;
   const next = { ...current, ...rest, rules: { ...current.rules, ...rules } };
-  const swapped = rest.issueTracker !== undefined && rest.issueTracker !== current.issueTracker;
-  if (swapped && rest.ticketPattern === undefined && current.ticketPattern === defaultTicketPattern(current.issueTracker)) {
+  // The page sends every option, so compare against the old default rather than checking for a missing pattern.
+  if (next.issueTracker !== current.issueTracker && next.ticketPattern === defaultTicketPattern(current.issueTracker)) {
     next.ticketPattern = defaultTicketPattern(next.issueTracker);
   }
   return boardOptionsSchema.parse(next);

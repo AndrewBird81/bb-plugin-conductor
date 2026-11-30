@@ -32,6 +32,7 @@ import {
   useOpenTicket,
   useReviewPolling,
   useTicketDetail,
+  useTrackerLabel,
 } from "./hooks";
 import { PlanReview } from "./PlanReview";
 import { StartBoard } from "./StartBoard";
@@ -125,12 +126,24 @@ function OverviewPage({ boardId }: { boardId: number }) {
 function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string }) {
   const go = useGo();
   const openAgent = useOpenAgentThread();
-  const integrations = useBoards().data?.integrations;
+  const boards = useBoards().data;
+  const integrations = boards?.integrations;
+  const tracker = useTrackerLabel(boardId);
+  const sweepError = useBoard(boardId).data?.sweepError;
   const { data, error } = useTicketDetail(boardId, ticketKey);
   if (error) return <Empty>{errorText(error)}</Empty>;
   if (!data) return <Empty>Loading…</Empty>;
   if (!data.detail) return <Empty>No ticket {ticketKey} on the board.</Empty>;
   const { ticket, decisions, stageEvents, reviews, issue, draftPlan } = data.detail;
+  const current = boards?.boards.find((b) => b.id === boardId);
+  const missingTracker =
+    current?.options.issueTracker === "github"
+      ? sweepError?.includes("GitHub")
+        ? "Log in with `gh auth login` on the bb server to see the issue's description and relations here."
+        : null
+      : integrations && !integrations.linear
+        ? "Install the Linear plugin to see the issue's description and relations here."
+        : null;
 
   return (
     <>
@@ -154,7 +167,7 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
             </span>
           )}
           {ticket.milestone && <span>{ticket.milestone}</span>}
-          {ticket.trackerState && <span>Linear: {ticket.trackerState}</span>}
+          {ticket.trackerState && <span>{tracker}: {ticket.trackerState}</span>}
           <span className="text-foreground">{STAGE_LABELS[ticket.stage]}</span>
           {ticket.stageNote && <span>“{ticket.stageNote}”</span>}
         </p>
@@ -163,7 +176,7 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
         <div className="flex flex-wrap gap-2">
           {ticket.trackerUrl && (
             <Button asChild size="sm" variant="outline">
-              <UrlLink href={ticket.trackerUrl}>Linear</UrlLink>
+              <UrlLink href={ticket.trackerUrl}>{tracker}</UrlLink>
             </Button>
           )}
           <Button size="sm" variant="outline" onClick={() => openAgent(ticket.leadThreadId, `${ticket.key} lead`)}>
@@ -247,14 +260,9 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
       )}
 
       {issue ? (
-        <LinearSection boardId={boardId} issue={issue} />
+        <IssueSection boardId={boardId} issue={issue} title={tracker} />
       ) : (
-        integrations &&
-        !integrations.linear && (
-          <p className="text-xs text-muted-foreground">
-            Install the Linear plugin to see the issue's description and relations here.
-          </p>
-        )
+        missingTracker && <p className="text-xs text-muted-foreground">{missingTracker}</p>
       )}
 
       <Section title="Stage history" count={stageEvents.length}>
@@ -345,7 +353,7 @@ function PullRequests({ ticket }: { ticket: Ticket }) {
   );
 }
 
-function LinearSection({ boardId, issue }: { boardId: number; issue: NonNullable<TicketDetail["issue"]> }) {
+function IssueSection({ boardId, issue, title }: { boardId: number; issue: NonNullable<TicketDetail["issue"]>; title: string }) {
   const openTicket = useOpenTicket();
   const relation = (label: string, items: { identifier: string; title: string }[]) =>
     items.length > 0 && (
@@ -367,7 +375,7 @@ function LinearSection({ boardId, issue }: { boardId: number; issue: NonNullable
       </p>
     );
   return (
-    <Section title="Linear">
+    <Section title={title}>
       <div className="space-y-2 text-sm">
         {relation("Blocks", issue.blocks)}
         {relation("Related", issue.related)}

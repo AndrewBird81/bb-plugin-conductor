@@ -74,9 +74,22 @@ update can break parts of it; each surface fails on its own.
 | [Linear](https://github.com/vburojevic/bb-plugin-linear) | Ticket keys from issue bindings, issue state, description and relations |
 | Code Review Workspace | Review rounds waiting on you; Code review stage |
 | GitHub PR Status (bundled) | The PR of each ticket's branch |
-| `gh` CLI, logged in | Done once a milestone is released |
+| `gh` CLI, logged in | Done once a milestone is released; issues on GitHub boards |
 
 Without them the board works from thread titles and what agents report.
+
+## GitHub Issues
+
+A board reads issues from Linear by default. In Settings, set **Issue tracker**
+to GitHub Issues to read them from GitHub instead. Ticket keys then look like
+`accounts-api#12` (repo, then issue number). Branches start with the issue
+number, for example `12-fix-login`, and plan files are named
+`<date>-<repo>-<n>-<slug>.md`. Switching the tracker keeps the tickets but
+clears their issue data.
+
+GitHub lookups use `gh` on the bb server, so it must be logged in. On a GitHub
+board, `bb conductor report` from a CLI needs the full `repo#12` key; a bare
+`#12` only resolves from an agent's thread.
 
 ## How stages are decided
 

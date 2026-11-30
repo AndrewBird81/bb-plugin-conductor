@@ -50,7 +50,11 @@ with a diff against the round before.
 
 ## Optional plugins
 
-- **Linear**: issue titles, state, description and relations.
+- **Linear**: issue titles, state, description and relations. A board can read
+  issues from GitHub Issues instead (Settings, Issue tracker). Keys are then
+  `repo#12`, branches start with the issue number, and lookups use `gh` on the
+  bb server. A CLI `bb conductor report` needs the full `repo#12` key; a bare
+  `#12` only resolves from an agent's thread.
 - **Code Review Workspace**: review rounds waiting on you.
 - **GitHub PR Status** (bundled): the PR of each ticket's branch.
 

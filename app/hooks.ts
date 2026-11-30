@@ -8,6 +8,7 @@ import {
 import { useEffect } from "react";
 import type { ExperimentalBadge } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
+import { TRACKER_LABELS } from "../src/options";
 import { CHANGED, rpcContract, type Stage, type Ticket } from "../src/contract";
 
 export const PANEL_PATH = "board";
@@ -25,6 +26,12 @@ function useLiveQuery<M extends Method>(
     if (enabled) void query.refetch();
   });
   return query;
+}
+
+/** "Linear" or "GitHub", for the board a ticket sits on. */
+export function useTrackerLabel(boardId: number): string {
+  const board = useBoards().data?.boards.find((b) => b.id === boardId);
+  return TRACKER_LABELS[board?.options.issueTracker ?? "linear"];
 }
 
 export const useBoards = () => useLiveQuery("boards.list", null);

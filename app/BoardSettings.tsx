@@ -4,12 +4,12 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { rpcContract } from "../src/contract";
-import { agentInstructions, INSTRUCTIONS_LIMIT, RULES, type BoardOptions, type RuleId } from "../src/options";
+import { agentInstructions, INSTRUCTIONS_LIMIT, defaultTicketPattern, RULES, TRACKER_IDS, TRACKER_LABELS, type BoardOptions, type RuleId, type TrackerId } from "../src/options";
 import { errorText, useBoards, useGo } from "./hooks";
 
 type TextField = Exclude<
   keyof BoardOptions,
-  "rules" | "extraRules" | "archiveDoneThreads" | "doneRecentDays" | "tellBlockedAgents"
+  "rules" | "extraRules" | "archiveDoneThreads" | "doneRecentDays" | "tellBlockedAgents" | "issueTracker"
 >;
 
 const FIELDS: { key: TextField; label: string; hint: string; placeholder?: string }[] = [
@@ -54,7 +54,7 @@ export function BoardSettings({ boardId }: { boardId: number }) {
 
   if (!board || !options) return <p className="text-sm text-muted-foreground">Loading…</p>;
   const codeReview = data?.integrations.codeReview ?? false;
-  const preview = agentInstructions({ name, options }, { key: "ABC-123", role: "lead" }, { codeReview });
+  const preview = agentInstructions({ name, options }, { key: options.issueTracker === "github" ? "web#12" : "ABC-123", role: "lead" }, { codeReview });
   const set = (patch: Partial<BoardOptions>) => {
     setOptions({ ...options, ...patch });
     setSaved(false);
@@ -86,6 +86,28 @@ export function BoardSettings({ boardId }: { boardId: number }) {
       </Field>
       <Field label="Orchestrator thread" hint="The thread whose children are this board's tickets.">
         <code className="text-xs">{board.orchestratorThreadId}</code>
+      </Field>
+      <Field
+        label="Issue tracker"
+        hint="Where tickets' issues live. Switching on a board with tickets keeps them but clears their issue data."
+      >
+        <select
+          aria-label="Issue tracker"
+          value={options.issueTracker}
+          onChange={(event) => {
+            const issueTracker = event.target.value as TrackerId;
+            // A default pattern follows the tracker; the server also swaps it, this keeps the field in step.
+            const wasDefault = options.ticketPattern === defaultTicketPattern(options.issueTracker);
+            set({ issueTracker, ...(wasDefault ? { ticketPattern: defaultTicketPattern(issueTracker) } : {}) });
+          }}
+          className="h-9 rounded-md border border-input bg-transparent px-2 text-sm"
+        >
+          {TRACKER_IDS.map((id) => (
+            <option key={id} value={id}>
+              {id === "github" ? "GitHub Issues" : TRACKER_LABELS[id]}
+            </option>
+          ))}
+        </select>
       </Field>
       {FIELDS.map((field) => (
         <Field key={field.key} label={field.label} hint={field.hint}>

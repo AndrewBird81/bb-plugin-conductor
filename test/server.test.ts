@@ -387,6 +387,25 @@ describe("ticket discovery", () => {
     expect(await pattern()).toBe("ABC-\\d+");
   });
 
+  it("swaps a default pattern when the page sends every option, and keeps a customised one", async () => {
+    const { harness } = await setup();
+    const options = async () =>
+      ((await harness.behavior.callRpc("boards.list", null)) as { boards: { options: BoardOptions }[] }).boards[0]!.options;
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { ...(await options()), issueTracker: "github" } });
+    expect((await options()).ticketPattern).toBe("(?:[\\w.-]+)?#\\d+");
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { ...(await options()), ticketPattern: "web#\\d+" } });
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { ...(await options()), issueTracker: "linear" } });
+    expect((await options()).ticketPattern).toBe("web#\\d+");
+  });
+
+  it("leaves other options alone when one is updated", async () => {
+    const { harness } = await setup();
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { milestoneLabel: "R$1" } });
+    await harness.behavior.callRpc("boards.update", { boardId: 1, options: { userName: "Sam" } });
+    const { boards } = (await harness.behavior.callRpc("boards.list", null)) as { boards: { options: BoardOptions }[] };
+    expect(boards[0]!.options).toMatchObject({ userName: "Sam", milestoneLabel: "R$1" });
+  });
+
   it("keeps issue data cleared when the switch lands during a sweep", async () => {
     const { harness, world } = await setup();
     // Holds the sweep after it has read the Linear bindings, before it stores them.
