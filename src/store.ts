@@ -620,6 +620,15 @@ export class BoardStore {
       .run(stateName, stateType, this.boardId, key);
   }
 
+  setTrackerLink(key: string, url: string | null, issueId: string | null): void {
+    this.db
+      .prepare(
+        `UPDATE tickets SET tracker_url = COALESCE(?, tracker_url), tracker_issue_id = COALESCE(?, tracker_issue_id)
+         WHERE board_id = ? AND key = ?`,
+      )
+      .run(url, issueId, this.boardId, key);
+  }
+
   trackerIssueId(key: string): string | null {
     return this.row(key)?.tracker_issue_id ?? null;
   }

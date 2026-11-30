@@ -94,7 +94,9 @@ export class BoardEngine {
   }
 
   /** Issue data from the old tracker would be wrong for the new one. */
-  trackerChanged(): void {
+  async trackerChanged(): Promise<void> {
+    // A sweep still running on the old tracker would write its data back after the clear.
+    if (this.sweeping) await this.sweeping;
     this.store.clearTrackerFields();
   }
 
@@ -167,6 +169,8 @@ export class BoardEngine {
       for (let i = 0; i < keys.length; i += 24) {
         for (const issue of (await tracker.resolve(keys.slice(i, i + 24), { threadId, projectId })).values()) {
           this.store.setTrackerState(issue.key, issue.stateName, issue.stateType);
+          // GitHub has no thread bindings, so this is where its tickets get their issue link.
+          if (tracker.id === "github") this.store.setTrackerLink(issue.key, issue.url, issue.issueId);
         }
       }
     }
@@ -807,7 +811,11 @@ export class BoardEngine {
       throw new Error("Report blocked with blockedBy (the ticket keys you wait on) or a note saying what you wait on.");
     }
     const tracker = this.tracker();
-    const blockedBy = [...new Set((input.blockedBy ?? []).map((k) => tracker.normalizeKey(k)).filter(Boolean))].slice(0, 5);
+    const ctx = threadId ? { threadId, projectId: this.store.getTicket(ticketKey)?.projectId ?? null } : null;
+    const keys = await Promise.all(
+      (input.blockedBy ?? []).map(async (k) => (ctx && (await tracker.canonicalKey(k, ctx))) || tracker.normalizeKey(k)),
+    );
+    const blockedBy = [...new Set(keys.filter(Boolean))].slice(0, 5);
     this.store.reportStage({ ...input, blockedBy, ticketKey, threadId });
     await this.refreshReviews();
     this.trackDone([this.store.getTicket(ticketKey)!]);

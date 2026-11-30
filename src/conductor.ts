@@ -158,7 +158,7 @@ export class Conductor {
     if (!current) throw new Error(`No board ${boardId}.`);
     const options = patch.options ? applyOptionsPatch(current.options, patch.options) : undefined;
     this.store.updateBoard(boardId, { name: patch.name, orchestratorThreadId: patch.orchestratorThreadId, options });
-    if (options && options.issueTracker !== current.options.issueTracker) this.engine(boardId).trackerChanged();
+    if (options && options.issueTracker !== current.options.issueTracker) await this.engine(boardId).trackerChanged();
     await this.engine(boardId).sweep();
     this.changed();
     return this.engine(boardId).summary();

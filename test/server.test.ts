@@ -12,6 +12,7 @@ import plugin, { ASK_TOOL, LEGACY_TOOLS, REPORT_TOOL, SETUP_SKILL, SKILL, SUBMIT
 import type { Board, Decision, PlanMark, PlanRound, Ticket, TicketDetail } from "../src/contract";
 import { agentInstructions, boardOptionsSchema, type BoardOptions } from "../src/options";
 import { MIGRATIONS, Store } from "../src/store";
+import { parseGithubRemote } from "../src/trackers/github";
 
 const ORCH = "thr_orch";
 
@@ -30,6 +31,8 @@ interface World {
   workspaces: Record<string, { dirty?: boolean; ahead?: number; noUpstream?: boolean; inMain?: boolean; offline?: boolean }>;
   /** Threads whose worktree bb removed after archiving. */
   removed: string[];
+  /** Awaited before each projects.list, to hold a sweep mid-way. */
+  beforeProjects: (() => Promise<void>) | null;
 }
 
 function thread(id: string, parentThreadId: string, title: string, extra = {}) {
@@ -50,8 +53,10 @@ async function setup(
     board?: Record<string, unknown>;
     peers?: string[];
     noBoard?: boolean;
-    /** Answers for `gh api <path>`, by path; anything else fails like a 404. */
-    github?: Record<string, string>;
+    /** Answers for `gh api <path>`, by path; an Error is thrown; anything else fails like a 404. */
+    github?: Record<string, string | Error>;
+    /** Git remote by project id, over the defaults. */
+    remotes?: Record<string, string | null>;
   } = {},
 ) {
   const world: World = {
@@ -83,6 +88,7 @@ async function setup(
     issueStates: {},
     workspaces: {},
     removed: [],
+    beforeProjects: null,
     ...options.world,
   };
   const metadata = new Map<string, Record<string, unknown>>();
@@ -159,10 +165,18 @@ async function setup(
         },
       },
       projects: {
-        list: async () => [
-          { id: "proj_api", name: "accounts-api" },
-          { id: "proj_web", name: "web-api" },
-        ],
+        list: async () => {
+          await world.beforeProjects?.();
+          const remotes: Record<string, string | null> = {
+            proj_api: "git@github.com:acme/accounts-api.git",
+            proj_web: "https://github.com/acme/web-api.git",
+            ...options.remotes,
+          };
+          return [
+            { id: "proj_api", name: "accounts-api", gitRemoteUrl: remotes.proj_api },
+            { id: "proj_web", name: "web-api", gitRemoteUrl: remotes.proj_web },
+          ];
+        },
       },
       files: {
         read: async ({ path, rootPath }: { path: string; rootPath?: string }) => {
@@ -264,6 +278,7 @@ async function setup(
     ghCalls.push(args[1]!);
     const answer = options.github?.[args[1]!];
     if (answer === undefined) throw new Error("gh: Not Found (HTTP 404)");
+    if (answer instanceof Error) throw answer;
     return `${answer}\n`;
   };
   await plugin(bb, { gh });
@@ -372,6 +387,26 @@ describe("ticket discovery", () => {
     expect(await pattern()).toBe("ABC-\\d+");
   });
 
+  it("keeps issue data cleared when the switch lands during a sweep", async () => {
+    const { harness, world } = await setup();
+    // Holds the sweep after it has read the Linear bindings, before it stores them.
+    let held!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => (held = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    world.beforeProjects = async () => {
+      held();
+      await gate;
+    };
+    const running = harness.behavior.callRpc("board.refresh", { boardId: 1 });
+    await reached;
+    const switched = harness.behavior.callRpc("boards.update", { boardId: 1, options: { issueTracker: "github" } });
+    release();
+    await Promise.all([running, switched]);
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets.find((t) => t.key === "ABC-101")).toMatchObject({ trackerUrl: null, trackerState: null });
+  });
+
   it("clears issue data when the board switches tracker, keeping its tickets", async () => {
     const { harness } = await setup();
     const abc101 = async () =>
@@ -398,6 +433,163 @@ describe("ticket discovery", () => {
     expect(board.sweepError).toBeNull();
     expect(board.tickets.find((t) => t.key === "ABC-101")).toMatchObject({ title: "avatar uploads", trackerUrl: null, stage: "planning" });
     expect(board.reviewsWaiting).toEqual([]);
+  });
+});
+
+describe("GitHub issues", () => {
+  const noReview = { round: { userArchivedAt: 1 } };
+  const leads = {
+    children: {
+      [ORCH]: [
+        thread("thr_lead1", ORCH, "#12 avatar uploads"),
+        thread("thr_lead2", ORCH, "web-api#7 image sizes", { projectId: "proj_web" }),
+        thread("thr_lead3", ORCH, "#13 profile page"),
+      ],
+      thr_lead1: [thread("thr_impl1", "thr_lead1", "#12 impl")],
+    },
+    bindings: {},
+  };
+  const issue12 = JSON.stringify({
+    state: "open",
+    title: "Avatar uploads",
+    html_url: "https://github.com/acme/accounts-api/issues/12",
+    body: "b",
+  });
+  const github = (extra: Record<string, string | Error> = {}) => ({ "repos/acme/accounts-api/issues/12": issue12, ...extra });
+  const gitHubBoard = (options: Parameters<typeof setup>[0] = {}) =>
+    setup({
+      ...options,
+      world: { ...leads, ...noReview, ...options.world },
+      board: { issueTracker: "github", ...options.board },
+      github: options.github ?? github(),
+    });
+  const ticketOf = async (harness: Harness, key: string) =>
+    ((await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board).tickets.find((t) => t.key === key);
+
+  it("keys tickets by issue number and reads their state", async () => {
+    const { harness } = await gitHubBoard();
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets.map((t) => t.key).sort()).toEqual(["accounts-api#12", "accounts-api#13", "web-api#7"]);
+    expect(board.tickets.find((t) => t.key === "accounts-api#12")).toMatchObject({
+      repo: "accounts-api",
+      trackerState: "Open",
+      trackerUrl: "https://github.com/acme/accounts-api/issues/12",
+    });
+    expect(board.sweepError).toBeNull();
+  });
+
+  it("is Done when the issue is closed as completed and every PR is merged", async () => {
+    const closed = (reason: string) =>
+      github({ "repos/acme/accounts-api/issues/12": JSON.stringify({ state: "closed", state_reason: reason, title: "Avatar uploads" }) });
+    const pr = { repo: "accounts-api", number: 40, state: "merged" };
+
+    const completed = await gitHubBoard({ github: closed("completed") });
+    await completed.harness.behavior.callAgentTool(REPORT_TOOL, { stage: "in-review", prs: [pr] }, { threadId: "thr_lead1" });
+    expect(await ticketOf(completed.harness, "accounts-api#12")).toMatchObject({ trackerState: "Closed", stage: "done" });
+
+    const notPlanned = await gitHubBoard({ github: closed("not_planned") });
+    await notPlanned.harness.behavior.callAgentTool(REPORT_TOOL, { stage: "in-review", prs: [pr] }, { threadId: "thr_lead1" });
+    const ticket = await ticketOf(notPlanned.harness, "accounts-api#12");
+    expect(ticket).toMatchObject({ trackerState: "Closed as not planned" });
+    expect(ticket!.stage).not.toBe("done");
+  });
+
+  it("skips a #n lead whose project has no GitHub remote", async () => {
+    for (const remote of [null, "git@gitlab.com:acme/accounts-api.git"]) {
+      const { harness } = await gitHubBoard({ remotes: { proj_api: remote } });
+      const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+      expect(board.tickets.map((t) => t.key)).toEqual(["web-api#7"]);
+      expect(board.sweepError).toBeNull();
+    }
+  });
+
+  it("lists tickets without issue data when gh fails", async () => {
+    const { harness } = await gitHubBoard({
+      github: { "repos/acme/accounts-api/issues/12": new Error("gh: authentication required\nrun gh auth login") },
+    });
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets.find((t) => t.key === "accounts-api#12")).toMatchObject({ trackerState: null });
+    expect(board.sweepError).toContain("GitHub issues unavailable");
+    expect(board.sweepError).toContain("gh: authentication required");
+    expect(board.sweepError).not.toContain("gh auth login");
+  });
+
+  it("resolves #12, Accounts-API#12 and accounts-api#12 to one ticket", async () => {
+    const { harness } = await gitHubBoard();
+    for (const ticket of ["#12", "Accounts-API#12", "accounts-api#12"]) {
+      expect(await harness.behavior.callAgentTool(REPORT_TOOL, { ticket, stage: "building" }, { threadId: "thr_lead1" })).toBe(
+        'accounts-api#12 is now "building" on the board.',
+      );
+    }
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets.map((t) => t.key).sort()).toEqual(["accounts-api#12", "accounts-api#13", "web-api#7"]);
+  });
+
+  it("matches a #n blocker to the stored ticket in the thread's repo", async () => {
+    const { harness } = await gitHubBoard();
+    await harness.behavior.callAgentTool(REPORT_TOOL, { stage: "blocked", blockedBy: ["#13"] }, { threadId: "thr_lead1" });
+    expect(await ticketOf(harness, "accounts-api#12")).toMatchObject({
+      blockedBy: ["accounts-api#13"],
+      blockers: [{ key: "accounts-api#13", onBoard: true }],
+    });
+  });
+
+  it("links a review round and a plan file by issue number", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pb-plans-"));
+    const file = join(dir, "2026-11-30-accounts-api-12-avatars.md");
+    writeFileSync(file, "# Avatars");
+    const { harness, world } = await gitHubBoard({ board: { plansDir: dir } });
+    await harness.behavior.callAgentTool(REPORT_TOOL, { ticket: "#13", stage: "building" }, { threadId: "thr_lead1" });
+    const waiting = async (gitRef: string) => {
+      world.round = { userArchivedAt: null, gitRef };
+      await harness.behavior.callRpc("reviews.poll", null);
+      return ((await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board).reviewsWaiting.map((r) => r.ticketKey);
+    };
+    expect(await waiting("adam/13-profile")).toEqual(["accounts-api#13"]);
+    expect(await waiting("adam/12-avatars")).toEqual(["accounts-api#12"]);
+
+    const { detail } = (await harness.behavior.callRpc("board.ticket", { boardId: 1, key: "accounts-api#12" })) as { detail: TicketDetail };
+    expect(detail.draftPlan).toMatchObject({ path: file });
+  });
+
+  it("shows the issue's description, blocks and related", async () => {
+    const { harness } = await gitHubBoard({
+      github: github({
+        "repos/acme/accounts-api/issues/12/dependencies/blocking": JSON.stringify([
+          { number: 14, title: "Render avatar", html_url: "https://github.com/acme/web-api/issues/14" },
+        ]),
+        "repos/acme/accounts-api/issues/12/parent": JSON.stringify({
+          number: 3,
+          title: "Profiles",
+          html_url: "https://github.com/acme/accounts-api/issues/3",
+        }),
+        "repos/acme/accounts-api/issues/12/sub_issues": JSON.stringify([
+          { number: 13, title: "Profile page", html_url: "https://github.com/acme/accounts-api/issues/13" },
+        ]),
+      }),
+    });
+    const { detail } = (await harness.behavior.callRpc("board.ticket", { boardId: 1, key: "accounts-api#12" })) as { detail: TicketDetail };
+    expect(detail.issue).toEqual({
+      identifier: "accounts-api#12",
+      title: "Avatar uploads",
+      url: "https://github.com/acme/accounts-api/issues/12",
+      stateName: "Open",
+      description: "b",
+      blocks: [{ identifier: "web-api#14", title: "Render avatar" }],
+      related: [
+        { identifier: "accounts-api#3", title: "Profiles" },
+        { identifier: "accounts-api#13", title: "Profile page" },
+      ],
+    });
+  });
+
+  it("reads owner and repo from GitHub remotes only", () => {
+    expect(parseGithubRemote("https://github.com/acme/accounts-api.git")).toEqual({ owner: "acme", repo: "accounts-api" });
+    expect(parseGithubRemote("https://github.com/acme/accounts-api")).toEqual({ owner: "acme", repo: "accounts-api" });
+    expect(parseGithubRemote("git@github.com:acme/accounts-api.git")).toEqual({ owner: "acme", repo: "accounts-api" });
+    expect(parseGithubRemote("ssh://git@github.com/acme/accounts-api.git")).toEqual({ owner: "acme", repo: "accounts-api" });
+    expect(parseGithubRemote("https://gitlab.com/acme/accounts-api.git")).toBeNull();
+    expect(parseGithubRemote(null)).toBeNull();
   });
 });
 
