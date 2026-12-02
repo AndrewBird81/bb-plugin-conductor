@@ -655,6 +655,7 @@ export class BoardEngine {
       options: board.options,
       openDecisions: this.store.listDecisions({ status: "open" }).filter((d) => !done.has(d.ticketKey)).length,
       tickets: this.store.listTickets().length,
+      history: this.store.root.boardEvents(board.id),
     };
   }
 
