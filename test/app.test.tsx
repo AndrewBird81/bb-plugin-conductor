@@ -113,6 +113,7 @@ const summary: BoardSummary = {
   options: boardOptionsSchema.parse({ milestonePattern: "^m(\\d+)-", rules: { onePrAtATime: true } }),
   openDecisions: 1,
   tickets: 2,
+  history: [],
 };
 
 const board: Board = {
@@ -158,6 +159,11 @@ const rpc = (
   "orchestrators.list": () => ({ boards: Object.fromEntries(boards.map((b) => [b.orchestratorThreadId, b.id])) }),
   "boards.create": ({ threadId }) => ({ ...summary, id: 2, orchestratorThreadId: threadId }),
   "boards.update": ({ boardId, name }) => ({ ...summary, id: boardId, name: name ?? summary.name }),
+  "boards.setOrchestrator": ({ boardId, threadId }) => ({
+    board: { ...summary, id: boardId, orchestratorThreadId: threadId },
+    moved: ["thr_lead1", "thr_lead2"],
+    failed: [],
+  }),
   "decisions.list": () => ({ decisions }),
   "decisions.answer": ({ id, choice, note }) => ({
     ...decision,
@@ -537,6 +543,28 @@ describe("boards", () => {
         }),
       ),
     );
+  });
+
+  it("hands the board to a new orchestrator from the settings page, and shows earlier changes", async () => {
+    const changed = { ...summary, history: [{ kind: "orchestrator" as const, note: "Orchestrator changed from thr_a to thr_orch.", at: 1 }] };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1/settings" }, { rpc: rpc([decision], [changed]) });
+    cleanup = () => slot.lifecycle.unmount();
+    expect((await slot.findByRole("list", { name: "Orchestrator history" })).textContent).toContain(
+      "Orchestrator changed from thr_a to thr_orch.",
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Change…" }));
+    fireEvent.change(slot.getByRole("textbox", { name: "New orchestrator thread id" }), { target: { value: " thr_new " } });
+    fireEvent.click(slot.getByRole("button", { name: "Change orchestrator" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual(
+        expect.objectContaining({
+          method: "boards.setOrchestrator",
+          input: { boardId: 1, threadId: "thr_new", moveChildren: true },
+        }),
+      ),
+    );
+    expect(await slot.findByText("Moved 2 threads under it.")).toBeTruthy();
+    expect(slot.inspection.rpcCalls.some((c) => c.method === "boards.update")).toBe(false);
   });
 
   it("offers a board from a top-level thread's menu, and opens it from its orchestrator", () => {
