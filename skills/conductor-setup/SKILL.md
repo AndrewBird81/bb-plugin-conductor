@@ -1,6 +1,6 @@
 ---
 name: conductor-setup
-description: Set up and use the Conductor plugin's boards. Use when the user asks to start a Conductor board, make a thread an orchestrator, change a board's rules or options, or move data from the Phase Board plugin.
+description: Set up and use the Conductor plugin's boards. Use when the user asks to start a Conductor board, make a thread an orchestrator, hand a board to a new orchestrator thread, change a board's rules or options, or move data from the Phase Board plugin.
 ---
 
 # Setting up Conductor
@@ -17,6 +17,24 @@ implementers. Other children show under "Other work".
 - From a shell: `bb conductor board create --thread <thread id> [--name …]`.
 - `bb conductor board list` shows boards; `bb conductor board remove <id>`
   removes one (threads are untouched).
+
+## Change the orchestrator
+
+When a board's orchestrator thread dies, or the user wants a new one, hand the
+board over; do not create a new board (that loses decisions, history and plan
+rounds, and reported stages fall back to inferred ones).
+
+- From a shell: `bb conductor board set <id> --orchestrator <thread id>`.
+- In bb: the board's **Settings** page, **Change…** next to Orchestrator thread.
+
+The board keeps its id, options, tickets, reported stages, decisions, history
+and plan rounds. The old orchestrator's child threads (archived ones too), and
+ticket threads left without a parent, move under the new thread. With
+`--keep-children` they stay put: existing tickets stay on the board, but new
+tickets are only found under the new thread; move threads by hand with
+`bb thread update <id> --parent-thread <thread id>`. The new thread must exist,
+not be archived, not run another board and not be a ticket thread on this
+board. The change is recorded in the board's history, shown in Settings.
 
 ## Options and rules
 
