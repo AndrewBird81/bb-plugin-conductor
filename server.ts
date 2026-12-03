@@ -334,14 +334,21 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
 
   bb.agents.configure((context) => {
     if (conductor.isOrchestrator(context.thread.id)) return { tools: [], skills: [SKILL, SETUP_SKILL] };
+    if (context.origin.kind === "fork") return { tools: [], skills: [SETUP_SKILL] };
     const meta = metadataSchema.safeParse(context.pluginMetadata);
-    const isSideChat = context.origin.kind === "fork";
-    const board = meta.success ? store.getBoard(meta.data.boardId) : null;
-    if (!meta.success || isSideChat || !board) return { tools: [], skills: [SETUP_SKILL] };
+    // A ticket thread spawned with a prompt can start before discovery has
+    // written its metadata; work its role out from its parent and title then.
+    const role = meta.success
+      ? meta.data
+      : Object.keys(context.pluginMetadata).length === 0
+        ? conductor.adoptUnlinkedThread({ ...context.thread, gitRemoteUrl: context.project.gitRemoteUrl })
+        : null;
+    const board = role ? store.getBoard(role.boardId) : null;
+    if (!role || !board) return { tools: [], skills: [SETUP_SKILL] };
     return {
       tools: [...(board.options.rules.askDecisions ? [ASK_TOOL] : []), REPORT_TOOL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL],
       skills: [SKILL],
-      instructions: agentInstructions(board, { key: meta.data.ticketKey, role: meta.data.role }, { codeReview: conductor.integrationsNow().codeReview }),
+      instructions: agentInstructions(board, { key: role.ticketKey, role: role.role }, { codeReview: conductor.integrationsNow().codeReview }),
     };
   });
 
