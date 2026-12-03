@@ -161,9 +161,7 @@ export class GithubTracker implements IssueTracker {
   matchesBranch(key: string, branch: string): boolean {
     const number = key.split("#")[1];
     if (!number) return false;
-    // A Code Review Workspace ref is `base...head`; only the head names the ticket.
-    const head = branch.split("...").at(-1) ?? "";
-    return new RegExp(`^${number}(-|$)`).test(head.split("/").at(-1) ?? "");
+    return new RegExp(`^${number}(-|$)`).test(branch.split("/").at(-1) ?? "");
   }
 
   matchesPlanFile(key: string, fileName: string): boolean {

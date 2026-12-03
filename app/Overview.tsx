@@ -461,7 +461,7 @@ export function BlockedNote({ ticket }: { ticket: Ticket }) {
           <span key={key}>
             {i > 0 && ", "}
             {ticket.blockers.find((b) => b.key === key)?.onBoard ? (
-              <button type="button" className="font-semibold hover:underline" onClick={() => openTicket(ticket.boardId, key)}>
+              <button type="button" className={cn(TEXT_LINK, "font-semibold")} onClick={() => openTicket(ticket.boardId, key)}>
                 {key}
               </button>
             ) : (

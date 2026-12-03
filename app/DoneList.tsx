@@ -2,7 +2,9 @@ import { useState } from "react";
 import { experimental_useRpcMutation as useRpcMutation } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
 import { rpcContract, type Decision, type Ticket } from "../src/contract";
+import { TEXT_LINK } from "./TicketLink";
 import { archiveLabel, errorText, formatTime, shortTitle, useBoard, useBoardDecisions, useGo } from "./hooks";
 
 /** Every Done ticket on a board, newest first; the board itself shows only the recent ones. */
@@ -53,7 +55,7 @@ function DoneRow({ ticket, decisions }: { ticket: Ticket; decisions: Decision[] 
   const label = archiveLabel(ticket);
   return (
     <li className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2.5 text-sm">
-      <button type="button" className="font-semibold hover:underline" onClick={() => go.ticket(ticket.boardId, ticket.key)}>
+      <button type="button" className={cn(TEXT_LINK, "font-semibold")} onClick={() => go.ticket(ticket.boardId, ticket.key)}>
         {ticket.key}
       </button>
       <span className="min-w-0 flex-1 truncate">{shortTitle(ticket.title)}</span>

@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Code Review Workspace 1.10 or newer: agents review their folder with `bb review` and report on each comment you send. The board reads where each review stands from Code Review Workspace's published status and finds it by the ticket's folder or threads. A ticket's page has Open review / Review changes. An older Code Review Workspace counts as missing.
-- A review's branch names a ticket only by its whole key: ABC-1 no longer matches `abc-12`, and on GitHub boards `12-` no longer matches `123-`.
+- A review's branch names a Linear ticket only by its whole key: ABC-1 no longer matches `abc-12`.
 - A click anywhere on a ticket's card opens its page.
 - Links on the board look like links, and a plan card in Waiting on you opens its review from a click anywhere on it.
 - The board no longer polls Code Review Workspace on a timer: it re-reads reviews after activity on a ticket's threads, and when the board page opens or comes back into view.

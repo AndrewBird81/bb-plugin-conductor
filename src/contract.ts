@@ -386,7 +386,7 @@ export const rpcContract = defineRpcContract({
     output: decisionSchema,
   },
   "decisions.retryDelivery": { input: decisionIdInput, output: decisionSchema },
-  /** Re-reads review rounds; the page calls it every few seconds while visible. */
+  /** Re-reads review rounds; the page calls it when it opens and when it comes back into view. */
   "reviews.poll": { input: z.null(), output: z.object({ changed: z.boolean() }) },
   /** Starts or opens the ticket's folder review in Code Review Workspace, from its lead thread. */
   "reviews.start": {
