@@ -243,6 +243,14 @@ export type NextPr = z.infer<typeof nextPrSchema>;
 export const integrationsSchema = z.object({ linear: z.boolean(), codeReview: z.boolean() });
 export type Integrations = z.infer<typeof integrationsSchema>;
 
+/** An entry in a board's own history; today only a change of orchestrator thread. */
+export const boardEventSchema = z.object({
+  kind: z.enum(["orchestrator"]),
+  note: z.string().nullable(),
+  at: z.number(),
+});
+export type BoardEvent = z.infer<typeof boardEventSchema>;
+
 export const boardSummarySchema = z.object({
   id: z.number().int(),
   name: z.string(),
@@ -250,6 +258,8 @@ export const boardSummarySchema = z.object({
   options: boardOptionsSchema,
   openDecisions: z.number().int(),
   tickets: z.number().int(),
+  /** The board's own history, newest first. */
+  history: z.array(boardEventSchema),
 });
 export type BoardSummary = z.infer<typeof boardSummarySchema>;
 
@@ -300,6 +310,25 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: boardSummarySchema,
+  },
+  /**
+   * Hands the board to another orchestrator thread, keeping its tickets,
+   * decisions, history and plan rounds. With moveChildren, the old
+   * orchestrator's child threads (archived ones too) move under the new one.
+   */
+  "boards.setOrchestrator": {
+    input: z
+      .object({
+        boardId: z.number().int().positive(),
+        threadId: z.string().trim().min(1).max(200),
+        moveChildren: z.boolean().optional(),
+      })
+      .strict(),
+    output: z.object({
+      board: boardSummarySchema,
+      moved: z.array(z.string()),
+      failed: z.array(z.object({ threadId: z.string(), error: z.string() })),
+    }),
   },
   "boards.remove": { input: boardIdInput, output: z.object({ removed: z.boolean() }) },
   "board.list": { input: boardIdInput, output: boardSchema },

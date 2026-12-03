@@ -67,6 +67,27 @@ update can break parts of it; each surface fails on its own.
 
 ![Board settings: options and agent rule switches](docs/screenshots/settings.png)
 
+## Change the orchestrator
+
+If the orchestrator thread dies (or you want a fresh one), hand the board to
+another thread instead of making a new board. Open **Settings**, choose
+**Change…** next to the orchestrator thread and give the new thread's id, or
+run:
+
+```
+bb conductor board set <board id> --orchestrator <thread id>
+```
+
+The board keeps its id, options, tickets, reported stages, decisions, history
+and plan rounds. The old orchestrator's child threads, archived ones too, move
+under the new thread, as do ticket threads that lost their parent when the old
+orchestrator was archived. Pass `--keep-children` (or untick the box in
+Settings) to leave them where they are; the board then keeps the tickets it has
+but only finds new ones under the new thread, and you can move threads yourself
+with `bb thread update <id> --parent-thread <thread id>`. The new thread can't
+be another board's orchestrator or one of this board's ticket threads. Each
+change is listed under the orchestrator in Settings.
+
 ## Optional plugins
 
 | Plugin | Adds |
@@ -149,7 +170,8 @@ the board sends that message itself once every blocking ticket is Done.
 ## CLI
 
 `bb conductor tickets | decisions | answer | withdraw | report | withdraw-plan | unarchive | sweep`,
-`bb conductor board list | create | set | remove`, and
+`bb conductor board list | create | set | remove` (`board set <id> --orchestrator <thread id>`
+hands a board to another thread), and
 `bb conductor import-phase-board`. Run any with `--help`.
 
 ## Data
