@@ -79,8 +79,30 @@ export type Route =
   | { kind: "ticket"; boardId: number; key: string }
   | { kind: "plan"; boardId: number; key: string; round: number | null };
 
+/**
+ * A ticket key as one subPath segment. Keys can hold `#` (GitHub's `repo#12`),
+ * `/`, `%` or spaces, so the key is percent-encoded here to stay one segment.
+ * bb splits the subPath on `/` and percent-encodes each segment again, and the
+ * panel gets its subPath back still encoded, so `parseRoute` decodes a key
+ * segment twice: `sous#88` travels as `sous%2388` and arrives as `sous%252388`.
+ */
+export function keySegment(key: string): string {
+  return encodeURIComponent(key);
+}
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 export function parseRoute(subPath: string): Route {
-  const [first = "", second = "", third = "", fourth = ""] = subPath.split("/").map((part) => decodeURIComponent(part));
+  const [first = "", rawKey = "", rawThird = "", rawFourth = ""] = subPath.split("/");
+  const [third, fourth] = [decodeSegment(rawThird), decodeSegment(rawFourth)];
+  // Undo bb's encoding, then keySegment's.
+  const second = decodeSegment(decodeSegment(rawKey));
   if (first === "") return { kind: "home" };
   if (first === "new") return { kind: "start" };
   const boardId = Number(first);
@@ -106,11 +128,11 @@ export function useGo() {
   const to = (subPath: string) => navigate.toPluginPanel(PANEL_PATH, { subPath });
   return {
     board: (boardId: number) => to(String(boardId)),
-    ticket: (boardId: number, key: string) => to(`${boardId}/${encodeURIComponent(key)}`),
+    ticket: (boardId: number, key: string) => to(`${boardId}/${keySegment(key)}`),
     settings: (boardId: number) => to(`${boardId}/settings`),
     done: (boardId: number) => to(`${boardId}/done`),
     plan: (boardId: number, key: string, round?: number) =>
-      to(`${boardId}/${encodeURIComponent(key)}/plan${round ? `/${round}` : ""}`),
+      to(`${boardId}/${keySegment(key)}/plan${round ? `/${round}` : ""}`),
     start: () => to("new"),
   };
 }
