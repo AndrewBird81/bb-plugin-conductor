@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - Review plan and the ticket page open on GitHub boards again. A key with `#` (`repo#12`) reached the page still encoded, so it said "sous%2388 has no plan yet". Ticket keys now survive the trip through the board's URL whatever they contain.
 - Hand a board to another orchestrator thread, for example when the old one died: `bb conductor board set <id> --orchestrator <thread id>`, or **Change…** next to the orchestrator in Settings. The board keeps its id, options, tickets, reported stages, decisions, history and plan rounds.
