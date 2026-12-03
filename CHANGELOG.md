@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Review plan and the ticket page open on GitHub boards again. A key with `#` (`repo#12`) reached the page still encoded, so it said "sous%2388 has no plan yet". Ticket keys now survive the trip through the board's URL whatever they contain.
+
 ## 0.6.0
 
 - Each board has an Issue tracker setting: Linear (default) or GitHub Issues. Switching keeps the tickets and clears their issue data.
