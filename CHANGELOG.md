@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A ticket thread spawned with a prompt now gets the board's tools, the conductor skill and the board's rules in its first session. That session could start before the board had found the thread, and then ran without them. The thread's role now comes from its parent and title when its session starts, the same way the board finds tickets, and the board records it straight away.
+
 ## 0.7.0
 
 - Review plan and the ticket page open on GitHub boards again. A key with `#` (`repo#12`) reached the page still encoded, so it said "sous%2388 has no plan yet". Ticket keys now survive the trip through the board's URL whatever they contain.

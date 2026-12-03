@@ -7,7 +7,7 @@ import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import plugin, { ASK_TOOL, LEGACY_TOOLS, REPORT_TOOL, SETUP_SKILL, SKILL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL } from "../server";
 import type { Board, BoardSummary, Decision, PlanMark, PlanRound, Ticket, TicketDetail } from "../src/contract";
 import { agentInstructions, boardOptionsSchema, type BoardOptions } from "../src/options";
@@ -1741,6 +1741,73 @@ describe("agent configuration", () => {
       await resolve(harness, { thread: { id: "thr_side" }, pluginMetadata: { boardId: 1, ticketKey: "ABC-101", role: "lead" }, origin: { kind: "fork", pluginId: "side-chat" } } as never),
     ).toMatchObject({ tools: [], skills: [SETUP_SKILL] });
     expect(await resolve(harness, { thread: { id: ORCH } })).toMatchObject({ tools: [], skills: [SKILL, SETUP_SKILL] });
+  });
+
+  describe("before discovery has written the thread's metadata", () => {
+    const TOOLS = [ASK_TOOL, REPORT_TOOL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL];
+
+    it("gives a new lead its tools, skill and board rules from its parent and title, then writes its metadata", async () => {
+      const { harness, metadata, world } = await setup({ board: { extraRules: "Never deploy." } });
+      // Spawned with a prompt: its session starts before the sweep reaches it.
+      world.children[ORCH]!.push(thread("thr_lead3", ORCH, "ABC-103 password reset"));
+      const config = await resolve(harness, { thread: { id: "thr_lead3", title: "ABC-103 password reset", parentThreadId: ORCH } });
+      expect(config.tools.map((t) => t.name).sort()).toEqual(TOOLS);
+      expect(config.skills).toEqual([SKILL]);
+      expect(config.instructions).toContain('ticket "ABC-103" as its lead');
+      expect(config.instructions).toContain("> Never deploy.");
+      await vi.waitFor(() => expect(metadata.get("thr_lead3")).toEqual({ boardId: 1, ticketKey: "ABC-103", role: "lead" }));
+      await vi.waitFor(async () => {
+        const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+        expect(board.tickets.map((t) => t.key)).toContain("ABC-103");
+      });
+    });
+
+    it("gives a lead's new child the lead's ticket as its implementer", async () => {
+      const { harness, metadata } = await setup();
+      const config = await resolve(harness, { thread: { id: "thr_impl2", title: "Write the migration", parentThreadId: "thr_lead1" } });
+      expect(config.tools.map((t) => t.name).sort()).toEqual(TOOLS);
+      expect(config.instructions).toContain('ticket "ABC-101" as its implementer');
+      await vi.waitFor(() => expect(metadata.get("thr_impl2")).toEqual({ boardId: 1, ticketKey: "ABC-101", role: "implementer" }));
+    });
+
+    it("keys a bare #n title on a GitHub board by the thread's project remote", async () => {
+      const { harness, metadata } = await setup({ board: { issueTracker: "github" } });
+      const config = await resolve(harness, {
+        thread: { id: "thr_gh", title: "#12 fix login", parentThreadId: ORCH },
+        project: { gitRemoteUrl: "git@github.com:acme/accounts-api.git" },
+      });
+      expect(config.instructions).toContain('ticket "accounts-api#12" as its lead');
+      await vi.waitFor(() => expect(metadata.get("thr_gh")).toMatchObject({ ticketKey: "accounts-api#12", role: "lead" }));
+      const noRemote = await resolve(harness, { thread: { id: "thr_gh2", title: "#13 other", parentThreadId: ORCH } });
+      expect(noRemote).toMatchObject({ tools: [], skills: [SETUP_SKILL] });
+    });
+
+    it("leaves other children, forks, orchestrators and unrelated threads alone", async () => {
+      const { harness, metadata } = await setup();
+      const before = new Map(metadata);
+      const nothing = { tools: [], skills: [SETUP_SKILL] };
+      // An orchestrator child whose title names no ticket.
+      expect(await resolve(harness, { thread: { id: "thr_chat", title: "Investigate flaky CI", parentThreadId: ORCH } })).toMatchObject(nothing);
+      // Forks of the orchestrator or of a lead, even with a ticket in the title.
+      for (const parentThreadId of [ORCH, "thr_lead1"]) {
+        expect(
+          await resolve(harness, {
+            thread: { id: `thr_fork_${parentThreadId}`, title: "ABC-101 avatar uploads", parentThreadId, sourceThreadId: parentThreadId },
+            origin: { kind: "fork", pluginId: "side-chat" },
+          }),
+        ).toMatchObject(nothing);
+      }
+      // The orchestrator keeps only the skills, even under a parent.
+      expect(await resolve(harness, { thread: { id: ORCH, title: "ABC-101 board", parentThreadId: "thr_lead1" } })).toMatchObject({
+        tools: [],
+        skills: [SKILL, SETUP_SKILL],
+      });
+      // A child of a thread on no board, and an implementer's own child.
+      expect(await resolve(harness, { thread: { id: "thr_x", title: "ABC-104 x", parentThreadId: "thr_random" } })).toMatchObject(nothing);
+      expect(await resolve(harness, { thread: { id: "thr_y", title: "ABC-104 y", parentThreadId: "thr_impl1" } })).toMatchObject(nothing);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(metadata).toEqual(before);
+    });
   });
 
   it("still answers the Phase Board tool names for agents started before the rename", async () => {

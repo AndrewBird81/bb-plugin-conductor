@@ -30,6 +30,20 @@ export function parseGithubRemote(url: string | null): Remote | null {
 const KEY = /^([\w.-]*)#(\d+)$/;
 const OWNER = /^[A-Za-z0-9-]+$/;
 
+/**
+ * `repo#12` for a normalized key; a bare `#12` takes `remoteRepo` (the lead's
+ * project remote). Null when the key is malformed or no repo is known.
+ */
+export function githubKey(normalized: string, remoteRepo: string | null): string | null {
+  const match = normalized.match(KEY);
+  if (!match) return null;
+  const [, named, number] = match;
+  const repo = named || remoteRepo?.toLowerCase();
+  // The repo goes into a `gh api` path.
+  if (!repo || repo.startsWith(".")) return null;
+  return `${repo}#${number}`;
+}
+
 const issueSchema = z.object({
   state: z.string(),
   state_reason: z.string().nullable().optional().catch(null),
@@ -81,13 +95,15 @@ export class GithubTracker implements IssueTracker {
   }
 
   async canonicalKey(raw: string, ctx: TrackerContext): Promise<string | null> {
-    const match = this.normalizeKey(raw).match(KEY);
-    if (!match) return null;
-    const [, named, number] = match;
-    const repo = named || (await this.remoteOf(ctx.projectId))?.repo.toLowerCase();
-    // The repo goes into a `gh api` path.
-    if (!repo || repo.startsWith(".")) return null;
-    return `${repo}#${number}`;
+    const key = this.normalizeKey(raw);
+    const named = key.match(KEY)?.[1];
+    if (named === undefined) return null;
+    // Only a bare `#12` needs the remote, so a named key costs no projects.list.
+    return githubKey(key, named ? null : ((await this.remoteOf(ctx.projectId))?.repo ?? null));
+  }
+
+  canonicalKeyNow(raw: string, gitRemoteUrl: string | null): string | null {
+    return githubKey(this.normalizeKey(raw), parseGithubRemote(gitRemoteUrl)?.repo ?? null);
   }
 
   async bindings(_leadThreadIds: string[]): Promise<Map<string, TrackerRef>> {

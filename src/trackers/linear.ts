@@ -85,6 +85,10 @@ export class LinearTracker implements IssueTracker {
     return this.normalizeKey(raw);
   }
 
+  canonicalKeyNow(raw: string, _gitRemoteUrl: string | null): string | null {
+    return this.normalizeKey(raw);
+  }
+
   async bindings(leadThreadIds: string[]): Promise<Map<string, TrackerRef>> {
     const out = new Map<string, TrackerRef>();
     if (!this.available) return out;

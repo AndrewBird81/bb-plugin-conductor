@@ -14,6 +14,7 @@ import {
   type Ticket,
 } from "./contract";
 import { deliver } from "./decisions";
+import { ticketRoleOf, type ThreadFacts, type ThreadRole } from "./discovery";
 import { Landings, runGh, type Gh } from "./github";
 import { applyOptionsPatch, boardOptionsSchema, DEFAULT_TICKET_PATTERN, defaultTicketPattern, type BoardOptionsPatch, type TrackerId } from "./options";
 import { planDiff, planFeedbackMessage } from "./plans";
@@ -492,6 +493,37 @@ export class Conductor {
   async threadStatusChanged(threadId: string, status: string): Promise<void> {
     const boards = new Set(this.store.threadLinks(threadId).map((link) => link.boardId));
     for (const boardId of boards) await this.engine(boardId).threadStatusChanged(threadId, status);
+  }
+
+  /**
+   * The ticket role of a thread that has no Conductor metadata yet, for agent
+   * configuration, which is synchronous and can run before the sweep that
+   * `thread.created` starts has written it. Uses only what is in memory: the
+   * thread's parent and title against the boards and links already stored.
+   * On a match it writes the metadata and starts that board's sweep, so the
+   * ticket, its links and later sessions catch up.
+   */
+  adoptUnlinkedThread(thread: ThreadFacts): ThreadRole | null {
+    const role = ticketRoleOf(thread, {
+      orchestratedBy: (threadId) => {
+        const board = this.store.boardForOrchestrator(threadId);
+        if (!board) return null;
+        const engine = this.engine(board.id);
+        return { boardId: board.id, ticketPattern: engine.ticketPattern(), tracker: engine.tracker() };
+      },
+      ledBy: (threadId) => this.store.threadLinks(threadId).filter((link) => link.role === "lead"),
+    });
+    if (role) void this.writeRole(thread.id, role);
+    return role;
+  }
+
+  private async writeRole(threadId: string, role: ThreadRole): Promise<void> {
+    try {
+      await this.bb.sdk.threads.updatePluginMetadata({ threadId, set: { ...role } });
+    } catch (error) {
+      this.bb.log.warn(`metadata for ${threadId}: ${String(error)}`);
+    }
+    await this.engine(role.boardId).sweep();
   }
 
   /** A new child of an orchestrator or of a ticket lead may be a ticket or an implementer. */
