@@ -31,6 +31,7 @@ const round: PlanRound = {
   decidedAt: null,
   deliveredAt: null,
   deliveryError: null,
+  fileChanged: false,
 };
 
 const ticket: Ticket = {
@@ -39,8 +40,14 @@ const ticket: Ticket = {
   title: "Accept avatar uploads on sign-up",
   repo: "accounts-api",
   projectId: "proj_api",
-  linearUrl: "https://linear.app/acme/issue/ABC-101",
-  linearState: "In Progress",
+  trackerUrl: "https://linear.app/acme/issue/ABC-101",
+  trackerState: "In Progress",
+  trackerStateType: "started",
+  doneAt: null,
+  archive: null,
+  blockedBy: [],
+  blockedAt: null,
+  blockers: [],
   leadThreadId: "thr_lead1",
   implementerThreadIds: ["thr_impl1"],
   environmentId: "env_1",
@@ -106,6 +113,7 @@ const summary: BoardSummary = {
   options: boardOptionsSchema.parse({ milestonePattern: "^m(\\d+)-", rules: { onePrAtATime: true } }),
   openDecisions: 1,
   tickets: 2,
+  history: [],
 };
 
 const board: Board = {
@@ -151,6 +159,11 @@ const rpc = (
   "orchestrators.list": () => ({ boards: Object.fromEntries(boards.map((b) => [b.orchestratorThreadId, b.id])) }),
   "boards.create": ({ threadId }) => ({ ...summary, id: 2, orchestratorThreadId: threadId }),
   "boards.update": ({ boardId, name }) => ({ ...summary, id: boardId, name: name ?? summary.name }),
+  "boards.setOrchestrator": ({ boardId, threadId }) => ({
+    board: { ...summary, id: boardId, orchestratorThreadId: threadId },
+    moved: ["thr_lead1", "thr_lead2"],
+    failed: [],
+  }),
   "decisions.list": () => ({ decisions }),
   "decisions.answer": ({ id, choice, note }) => ({
     ...decision,
@@ -408,7 +421,7 @@ describe.each([
     const slot = renderSlot(app.navPanels[0]!, { subPath: "1/ABC-101" }, {
       rpc: handlers({
         ...rpc([decision], [summary], current),
-        "board.ticket": () => ({ detail: { ticket, decisions: [decision], stageEvents: [], reviews: [], linear: null } }),
+        "board.ticket": () => ({ detail: { ticket, decisions: [decision], stageEvents: [], reviews: [], issue: null, draftPlan: null } }),
       }),
     });
     cleanup = () => slot.lifecycle.unmount();
@@ -462,6 +475,175 @@ describe("review refresh", () => {
       }
     },
   );
+});
+
+describe("done tickets", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const doneTicket = (key: string, title: string, ageMs: number, archive: Ticket["archive"] = null): Ticket => ({
+    ...drafted,
+    key,
+    title,
+    stage: "done",
+    doneAt: Date.now() - ageMs,
+    archive,
+    prs: [{ repo: "media-jobs", number: 60, url: null, label: null, base: null, state: "merged" }],
+  });
+  const recent = doneTicket("ABC-110", "Recent finish", 2 * 60 * 60 * 1000);
+  const old = doneTicket("ABC-111", "Old finish", 10 * DAY);
+  const archived = doneTicket("ABC-112", "Archived finish", 60 * 60 * 1000, {
+    state: "archived",
+    reason: null,
+    threadIds: ["thr_lead12"],
+    at: 1,
+  });
+  const kept = doneTicket("ABC-113", "Kept finish", 5 * DAY, { state: "kept", reason: "PR #57 held", threadIds: [], at: 1 });
+  const doneBoard: Board = { ...board, tickets: [ticket, drafted, recent, old, archived, kept] };
+  const keptDecision: Decision = { ...decision, id: 8, ref: "D-8", ticketKey: "ABC-113" };
+
+  it("shows only recent, unarchived Done tickets on the board, and links to the rest", async () => {
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1" }, { rpc: rpc([decision], [summary], doneBoard) });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Accept avatar uploads on sign-up");
+    const done = slot.getByRole("region", { name: "Done" });
+    expect(done.textContent).toContain("ABC-110");
+    expect(done.textContent).not.toContain("ABC-111");
+    expect(done.textContent).not.toContain("ABC-112");
+    fireEvent.click(within(done).getByRole("button", { name: "All 4 done tickets →" }));
+    expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ options: { subPath: "1/done" } });
+  });
+
+  it("keeps Done tickets out of the sidebar behind one Done row", async () => {
+    const slot = renderSlot({ component: app.navPanels[0]!.experimental_sidebar! }, { subPath: "1" }, {
+      rpc: rpc([decision], [summary], doneBoard),
+    });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("ABC-104");
+    expect(slot.queryByText("ABC-110")).toBeNull();
+    fireEvent.click(slot.getByRole("button", { name: "Done (4)" }));
+    expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ options: { subPath: "1/done" } });
+  });
+
+  it("lists every Done ticket with its archive state, filters them, and withdraws a decision that keeps one", async () => {
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1/done" }, {
+      rpc: { ...rpc([keptDecision], [summary], doneBoard), "decisions.withdraw": () => ({ ...keptDecision, status: "withdrawn" }) },
+    });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Done (4)");
+    expect(slot.container.textContent).toContain("kept: PR #57 held");
+    expect(slot.container.textContent).toContain("Archived");
+    fireEvent.click(slot.getByRole("button", { name: "Withdraw decision" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual({ method: "decisions.withdraw", input: { id: 8, note: "The ticket is Done." } }),
+    );
+    fireEvent.change(slot.getByLabelText("Filter done tickets"), { target: { value: "old" } });
+    expect(slot.queryByText("ABC-110")).toBeNull();
+    expect(slot.getByText("ABC-111")).toBeTruthy();
+  });
+
+  it("offers Unarchive on an archived ticket and shows the archive in its history", async () => {
+    const detail = {
+      ticket: archived,
+      decisions: [],
+      stageEvents: [{ kind: "archived" as const, stage: null, note: "Archived 2 threads", threadId: null, at: 1 }],
+      reviews: [],
+      issue: null,
+    };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1/ABC-112" }, {
+      rpc: {
+        ...rpc([decision], [summary], doneBoard),
+        "board.ticket": () => ({ detail }),
+        "ticket.unarchive": () => ({ ticket: { ...archived, archive: { ...archived.archive!, state: "unarchived" as const } } }),
+      },
+    });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Archived 2 threads");
+    fireEvent.click(slot.getByRole("button", { name: "Unarchive" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual({ method: "ticket.unarchive", input: { boardId: 1, key: "ABC-112" } }),
+    );
+  });
+});
+
+describe("Linear and open PRs", () => {
+  it("notes when Linear says Done while PRs are still open", async () => {
+    const closedEarly: Board = { ...board, tickets: [ticket, { ...drafted, trackerStateType: "completed", trackerState: "Done" }] };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1" }, { rpc: rpc([decision], [summary], closedEarly) });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Accept avatar uploads on sign-up");
+    expect(slot.getByRole("region", { name: "In review" }).textContent).toContain("Linear says Done; 2 PRs still open.");
+  });
+});
+
+describe("GitHub boards", () => {
+  const githubSummary: BoardSummary = { ...summary, options: boardOptionsSchema.parse({ issueTracker: "github" }) };
+
+  it("names GitHub when it says Done while PRs are still open", async () => {
+    const closedEarly: Board = {
+      ...board,
+      board: githubSummary,
+      tickets: [ticket, { ...drafted, trackerStateType: "completed", trackerState: "Closed" }],
+    };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1" }, { rpc: rpc([decision], [githubSummary], closedEarly) });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Accept avatar uploads on sign-up");
+    expect(slot.getByRole("region", { name: "In review" }).textContent).toContain("GitHub says Done; 2 PRs still open.");
+  });
+
+  it("offers the issue tracker in settings", async () => {
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1/settings" }, { rpc: rpc() });
+    cleanup = () => slot.lifecycle.unmount();
+    const select = (await slot.findByRole("combobox", { name: "Issue tracker" })) as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual(["Linear", "GitHub Issues"]);
+    fireEvent.change(select, { target: { value: "github" } });
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual(
+        expect.objectContaining({
+          method: "boards.update",
+          input: expect.objectContaining({ options: expect.objectContaining({ issueTracker: "github" }) }),
+        }),
+      ),
+    );
+  });
+});
+
+describe("blocked tickets", () => {
+  const blocked: Ticket = {
+    ...drafted,
+    key: "ABC-105",
+    title: "Crop presets",
+    stage: "blocked",
+    stageSource: "reported",
+    reportedStage: "blocked",
+    stageNote: "route PR",
+    prs: [],
+    blockedBy: ["ABC-104", "OPS-7"],
+    blockedAt: 1,
+    blockers: [
+      { key: "ABC-104", onBoard: true, stage: "done", moved: { stage: "done", note: null, at: Date.now() - 60_000 }, told: false },
+      { key: "OPS-7", onBoard: false, stage: null, moved: null, told: false },
+    ],
+  };
+  const blockedBoard: Board = { ...board, tickets: [ticket, drafted, blocked] };
+
+  it("shows Blocked apart from Building, with what it waits on, and tells the agent when a blocker is Done", async () => {
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1" }, {
+      rpc: { ...rpc([decision], [summary], blockedBoard), "ticket.tellUnblocked": () => ({ ticket: blocked }) },
+    });
+    cleanup = () => slot.lifecycle.unmount();
+    await slot.findByText("Crop presets");
+    const section = slot.getByRole("region", { name: "Blocked" });
+    expect(section.textContent).toContain("Blocked on ABC-104, OPS-7: route PR");
+    expect(section.textContent).toContain("ABC-104 is Done.");
+    expect(slot.getByRole("region", { name: "Building" }).textContent).not.toContain("ABC-105");
+
+    fireEvent.click(within(section).getByRole("button", { name: "ABC-104" }));
+    expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ options: { subPath: "1/ABC-104" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Tell the agent" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual({ method: "ticket.tellUnblocked", input: { boardId: 1, key: "ABC-105" } }),
+    );
+  });
 });
 
 describe("badge", () => {
@@ -558,6 +740,28 @@ describe("boards", () => {
         }),
       ),
     );
+  });
+
+  it("hands the board to a new orchestrator from the settings page, and shows earlier changes", async () => {
+    const changed = { ...summary, history: [{ kind: "orchestrator" as const, note: "Orchestrator changed from thr_a to thr_orch.", at: 1 }] };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "1/settings" }, { rpc: rpc([decision], [changed]) });
+    cleanup = () => slot.lifecycle.unmount();
+    expect((await slot.findByRole("list", { name: "Orchestrator history" })).textContent).toContain(
+      "Orchestrator changed from thr_a to thr_orch.",
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Change…" }));
+    fireEvent.change(slot.getByRole("textbox", { name: "New orchestrator thread id" }), { target: { value: " thr_new " } });
+    fireEvent.click(slot.getByRole("button", { name: "Change orchestrator" }));
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls).toContainEqual(
+        expect.objectContaining({
+          method: "boards.setOrchestrator",
+          input: { boardId: 1, threadId: "thr_new", moveChildren: true },
+        }),
+      ),
+    );
+    expect(await slot.findByText("Moved 2 threads under it.")).toBeTruthy();
+    expect(slot.inspection.rpcCalls.some((c) => c.method === "boards.update")).toBe(false);
   });
 
   it("offers a board from a top-level thread's menu, and opens it from its orchestrator", () => {
@@ -672,7 +876,7 @@ describe("review changes", () => {
     createdAt: 5,
     since: 6,
   };
-  const detail = (reviews: Review[]): TicketDetail => ({ ticket, decisions: [], stageEvents: [], reviews, linear: null });
+  const detail = (reviews: Review[]): TicketDetail => ({ ticket, decisions: [], stageEvents: [], reviews, issue: null, draftPlan: null });
   const ticketRpc = (reviews: Review[], codeReview = true, start?: () => { targetKey: string }) => {
     const current = { ...board, integrations: { linear: true, codeReview } };
     return handlers({

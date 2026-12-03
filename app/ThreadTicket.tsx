@@ -6,13 +6,14 @@ import {
   type ExperimentalThreadInfoProps,
   type PluginThreadHeaderActionProps,
 } from "@get-bb/plugin-sdk/app";
-import { STAGE_LABELS, useGo, useOpenTicket, useThreadTicket } from "./hooks";
+import { STAGE_LABELS, useGo, useOpenTicket, useThreadTicket, useTrackerLabel } from "./hooks";
 import { DecisionCard } from "./DecisionCard";
 
 /** Rows in the thread Info tab; nothing for threads that are not tickets. */
 export function TicketInfoRows({ threadId }: ExperimentalThreadInfoProps) {
   const openTicket = useOpenTicket();
   const { data } = useThreadTicket(threadId);
+  const tracker = useTrackerLabel(data?.ticket?.boardId ?? 0);
   const ticket = data?.ticket;
   if (!ticket) return null;
   const open = data.decisions.filter((d) => d.status === "open").length;
@@ -27,10 +28,10 @@ export function TicketInfoRows({ threadId }: ExperimentalThreadInfoProps) {
         {STAGE_LABELS[ticket.stage]} · {data.role}
         {ticket.milestone ? ` · ${ticket.milestone}` : ""}
       </DetailRow>
-      {ticket.linearUrl && (
-        <DetailRow label="Linear">
-          <UrlLink href={ticket.linearUrl} className="hover:underline">
-            {ticket.linearState ?? ticket.key}
+      {ticket.trackerUrl && (
+        <DetailRow label={tracker}>
+          <UrlLink href={ticket.trackerUrl} className="hover:underline">
+            {ticket.trackerState ?? ticket.key}
           </UrlLink>
         </DetailRow>
       )}

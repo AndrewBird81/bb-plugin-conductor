@@ -15,10 +15,12 @@ import { rpcContract, type Review, type Ticket, type TicketDetail } from "../src
 import { useOpenAgentThread, useOrchestratorTabOnFirstVisit } from "./AgentTabs";
 import { DecisionCard } from "./DecisionCard";
 import { TEXT_LINK } from "./TicketLink";
-import { Overview } from "./Overview";
+import { BlockedNote, Overview } from "./Overview";
 import { BoardSettings } from "./BoardSettings";
+import { DoneList } from "./DoneList";
 import {
   STAGE_LABELS,
+  archiveLabel,
   errorText,
   formatTime,
   parseRoute,
@@ -31,6 +33,7 @@ import {
   useOpenTicket,
   useReviewRefresh,
   useTicketDetail,
+  useTrackerLabel,
 } from "./hooks";
 import { PlanReview } from "./PlanReview";
 import { StartBoard } from "./StartBoard";
@@ -71,6 +74,7 @@ export function BoardPage({ subPath }: PluginNavPanelProps) {
   else if (route.kind === "start" || (route.kind === "home" && list!.length === 0)) body = <StartBoard />;
   else if (boardId === null || !list!.some((b) => b.id === boardId)) body = <Empty>That board no longer exists.</Empty>;
   else if (route.kind === "settings") body = <BoardSettings boardId={boardId} />;
+  else if (route.kind === "done") body = <DoneList boardId={boardId} />;
   else if (route.kind === "ticket") body = <TicketView boardId={boardId} ticketKey={route.key} />;
   else if (route.kind === "plan") body = <PlanReview boardId={boardId} ticketKey={route.key} roundN={route.round} />;
   else body = <OverviewPage boardId={boardId} />;
@@ -123,12 +127,24 @@ function OverviewPage({ boardId }: { boardId: number }) {
 function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string }) {
   const go = useGo();
   const openAgent = useOpenAgentThread();
-  const integrations = useBoards().data?.integrations;
+  const boards = useBoards().data;
+  const integrations = boards?.integrations;
+  const tracker = useTrackerLabel(boardId);
+  const sweepError = useBoard(boardId).data?.sweepError;
   const { data, error } = useTicketDetail(boardId, ticketKey);
   if (error) return <Empty>{errorText(error)}</Empty>;
   if (!data) return <Empty>Loading…</Empty>;
   if (!data.detail) return <Empty>No ticket {ticketKey} on the board.</Empty>;
-  const { ticket, decisions, stageEvents, reviews, linear } = data.detail;
+  const { ticket, decisions, stageEvents, reviews, issue, draftPlan } = data.detail;
+  const current = boards?.boards.find((b) => b.id === boardId);
+  const missingTracker =
+    current?.options.issueTracker === "github"
+      ? sweepError?.includes("GitHub")
+        ? "Log in with `gh auth login` on the bb server to see the issue's description and relations here."
+        : null
+      : integrations && !integrations.linear
+        ? "Install the Linear plugin to see the issue's description and relations here."
+        : null;
 
   return (
     <>
@@ -136,9 +152,9 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
         <button
           type="button"
           className="text-xs text-muted-foreground hover:underline"
-          onClick={() => go.board(boardId)}
+          onClick={() => (ticket.stage === "done" ? go.done(boardId) : go.board(boardId))}
         >
-          ← All tickets
+          {ticket.stage === "done" ? "← Done tickets" : "← All tickets"}
         </button>
         <h1 className="text-lg font-semibold">
           {ticket.key} {shortTitle(ticket.title)}
@@ -152,14 +168,16 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
             </span>
           )}
           {ticket.milestone && <span>{ticket.milestone}</span>}
-          {ticket.linearState && <span>Linear: {ticket.linearState}</span>}
+          {ticket.trackerState && <span>{tracker}: {ticket.trackerState}</span>}
           <span className="text-foreground">{STAGE_LABELS[ticket.stage]}</span>
           {ticket.stageNote && <span>“{ticket.stageNote}”</span>}
         </p>
+        {ticket.stage === "done" && <ArchiveLine boardId={boardId} ticket={ticket} />}
+        {ticket.stage === "blocked" && <BlockedNote ticket={ticket} />}
         <div className="flex flex-wrap gap-2">
-          {ticket.linearUrl && (
+          {ticket.trackerUrl && (
             <Button asChild size="sm" variant="outline">
-              <UrlLink href={ticket.linearUrl}>Linear</UrlLink>
+              <UrlLink href={ticket.trackerUrl}>{tracker}</UrlLink>
             </Button>
           )}
           <Button size="sm" variant="outline" onClick={() => openAgent(ticket.leadThreadId, `${ticket.key} lead`)}>
@@ -196,6 +214,15 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
             )}
           </p>
         </Section>
+      )}
+      {draftPlan && (
+        <p className="text-sm text-muted-foreground">
+          Draft plan in the plans folder, not submitted:{" "}
+          <span className="font-mono text-xs" title={draftPlan.path}>
+            {draftPlan.path.split("/").at(-1)}
+          </span>{" "}
+          ({formatTime(draftPlan.modifiedAt)}). It reaches you when the agent submits it.
+        </p>
       )}
 
       <Section title="Decisions" count={decisions.length}>
@@ -243,15 +270,10 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
         </Section>
       )}
 
-      {linear ? (
-        <LinearSection boardId={boardId} linear={linear} />
+      {issue ? (
+        <IssueSection boardId={boardId} issue={issue} title={tracker} />
       ) : (
-        integrations &&
-        !integrations.linear && (
-          <p className="text-xs text-muted-foreground">
-            Install the Linear plugin to see the issue's description and relations here.
-          </p>
-        )
+        missingTracker && <p className="text-xs text-muted-foreground">{missingTracker}</p>
       )}
 
       <Section title="Stage history" count={stageEvents.length}>
@@ -262,7 +284,9 @@ function TicketView({ boardId, ticketKey }: { boardId: number; ticketKey: string
             {stageEvents.map((e, i) => (
               <li key={i} className="flex gap-3">
                 <span className="w-32 shrink-0 text-muted-foreground">{formatTime(e.at)}</span>
-                <span className="w-28 shrink-0">{e.stage ? STAGE_LABELS[e.stage] : "Update"}</span>
+                <span className="w-28 shrink-0">
+                  {e.kind === "archived" ? "Archived" : e.kind === "unarchived" ? "Unarchived" : e.stage ? STAGE_LABELS[e.stage] : "Update"}
+                </span>
                 <span className="text-muted-foreground">{e.note}</span>
               </li>
             ))}
@@ -315,6 +339,31 @@ function ReviewChanges({ boardId, ticket, reviews }: { boardId: number; ticket: 
   );
 }
 
+function ArchiveLine({ boardId, ticket }: { boardId: number; ticket: Ticket }) {
+  const unarchive = useRpcMutation({ contract: rpcContract, method: "ticket.unarchive" });
+  const label = archiveLabel(ticket);
+  if (!label) return null;
+  return (
+    <p className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+      <span>
+        Threads: {label}
+        {ticket.archive?.state === "archived" && ` ${formatTime(ticket.archive.at)}`}
+      </span>
+      {ticket.archive?.state === "archived" && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={unarchive.isPending}
+          onClick={() => void unarchive.mutate({ boardId, key: ticket.key }).catch(() => {})}
+        >
+          {unarchive.isPending ? "Unarchiving…" : "Unarchive"}
+        </Button>
+      )}
+      {unarchive.error && <span className="text-destructive">{errorText(unarchive.error)}</span>}
+    </p>
+  );
+}
+
 function PullRequests({ ticket }: { ticket: Ticket }) {
   const { data } = useRpcKeyedQuery({
     pluginId: "bb--github-pr-status",
@@ -357,7 +406,7 @@ function PullRequests({ ticket }: { ticket: Ticket }) {
   );
 }
 
-function LinearSection({ boardId, linear }: { boardId: number; linear: NonNullable<TicketDetail["linear"]> }) {
+function IssueSection({ boardId, issue, title }: { boardId: number; issue: NonNullable<TicketDetail["issue"]>; title: string }) {
   const openTicket = useOpenTicket();
   const relation = (label: string, items: { identifier: string; title: string }[]) =>
     items.length > 0 && (
@@ -379,15 +428,15 @@ function LinearSection({ boardId, linear }: { boardId: number; linear: NonNullab
       </p>
     );
   return (
-    <Section title="Linear">
+    <Section title={title}>
       <div className="space-y-2 text-sm">
-        {relation("Blocks", linear.blocks)}
-        {relation("Related", linear.related)}
-        {linear.description && (
+        {relation("Blocks", issue.blocks)}
+        {relation("Related", issue.related)}
+        {issue.description && (
           <details className="rounded-lg border border-border px-3 py-2">
             <summary className="cursor-pointer text-muted-foreground">Description and acceptance criteria</summary>
             <div className="pt-2">
-              <Markdown content={linear.description} />
+              <Markdown content={issue.description} />
             </div>
           </details>
         )}

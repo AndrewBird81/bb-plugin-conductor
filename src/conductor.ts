@@ -14,7 +14,9 @@ import {
   type Ticket,
 } from "./contract";
 import { deliver } from "./decisions";
-import { applyOptionsPatch, boardOptionsSchema, DEFAULT_TICKET_PATTERN, type BoardOptionsPatch } from "./options";
+import { ticketRoleOf, type ThreadFacts, type ThreadRole } from "./discovery";
+import { Landings, runGh, type Gh } from "./github";
+import { applyOptionsPatch, boardOptionsSchema, DEFAULT_TICKET_PATTERN, defaultTicketPattern, type BoardOptionsPatch, type TrackerId } from "./options";
 import { codeReviews, type LinkedReview } from "./peers";
 import { planDiff, planFeedbackMessage } from "./plans";
 import type { NewDecision, Store, TableName } from "./store";
@@ -27,10 +29,18 @@ const exportSchema = z.object({
   tables: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))),
 });
 
+/** Phase Board exports predate the tracker rename and still name these columns linear_*. */
+const LEGACY_COLUMNS: Record<string, string> = {
+  linear_url: "tracker_url",
+  linear_issue_id: "tracker_issue_id",
+  linear_state: "tracker_state",
+  linear_state_type: "tracker_state_type",
+};
+
 /** Columns of the Phase Board tables that Conductor keeps, per table. */
 const IMPORT_COLUMNS: Record<TableName, string[]> = {
   tickets: [
-    "key", "title", "repo", "project_id", "linear_url", "linear_issue_id", "linear_state", "lead_thread_id",
+    "key", "title", "repo", "project_id", "tracker_url", "tracker_issue_id", "tracker_state", "lead_thread_id",
     "environment_id", "branch", "base", "reported_milestone", "reported_stage", "reported_at", "stage_note",
     "prs_json", "updated_at",
   ],
@@ -54,10 +64,15 @@ export class Conductor {
   private readonly engines = new Map<number, BoardEngine>();
   private integrations: Integrations = { linear: false, codeReview: false };
 
+  private readonly landings: Landings;
+
   constructor(
     private readonly bb: BbPluginApi,
     private readonly store: Store,
-  ) {}
+    private readonly gh: Gh = runGh,
+  ) {
+    this.landings = new Landings(gh, (message) => bb.log.warn(message));
+  }
 
   integrationsNow(): Integrations {
     return this.integrations;
@@ -103,6 +118,8 @@ export class Conductor {
         () => this.integrations,
         () => this.codeReviews(),
         () => this.changed(),
+        this.landings,
+        this.gh,
       );
       this.engines.set(boardId, engine);
     }
@@ -131,10 +148,12 @@ export class Conductor {
     if (existing) throw new Error(`Thread ${input.threadId} already runs board ${existing.id} (${existing.name}).`);
     const thread = await this.bb.sdk.threads.get({ threadId: input.threadId });
     const title = (thread as { title?: string | null }).title;
+    await this.refreshIntegrations();
+    const issueTracker: TrackerId = this.integrations.linear ? "linear" : "github";
     const board = this.store.createBoard({
       name: input.name ?? title ?? `Board ${this.store.listBoards().length + 1}`,
       orchestratorThreadId: input.threadId,
-      options: boardOptionsSchema.parse({}),
+      options: boardOptionsSchema.parse({ issueTracker, ticketPattern: defaultTicketPattern(issueTracker) }),
     });
     await this.engine(board.id).sweep();
     this.changed();
@@ -158,14 +177,95 @@ export class Conductor {
   ): Promise<BoardSummary> {
     const current = this.store.getBoard(boardId);
     if (!current) throw new Error(`No board ${boardId}.`);
-    this.store.updateBoard(boardId, {
-      name: patch.name,
-      orchestratorThreadId: patch.orchestratorThreadId,
-      options: patch.options ? applyOptionsPatch(current.options, patch.options) : undefined,
-    });
+    // Through the same checks and history as a deliberate change; child threads stay where they are.
+    if (patch.orchestratorThreadId !== undefined && patch.orchestratorThreadId.trim() !== current.orchestratorThreadId) {
+      await this.setOrchestrator(boardId, patch.orchestratorThreadId, { moveChildren: false });
+    }
+    const options = patch.options ? applyOptionsPatch(current.options, patch.options) : undefined;
+    this.store.updateBoard(boardId, { name: patch.name, options });
+    if (options && options.issueTracker !== current.options.issueTracker) await this.engine(boardId).trackerChanged();
     await this.engine(boardId).sweep();
     this.changed();
     return this.engine(boardId).summary();
+  }
+
+  /**
+   * Hands a board to another orchestrator thread, for example when the old
+   * one died. The board keeps its id, options, tickets, decisions, history
+   * and plan rounds; tickets are keyed by the board, so the threads found
+   * under the new orchestrator match their stored tickets and reports. With
+   * moveChildren, the old orchestrator's children (archived ones too) and any
+   * of the board's ticket threads left without a parent move under the new one.
+   */
+  async setOrchestrator(
+    boardId: number,
+    threadId: string,
+    { moveChildren }: { moveChildren: boolean },
+  ): Promise<{ board: BoardSummary; moved: string[]; failed: { threadId: string; error: string }[] }> {
+    const current = this.store.getBoard(boardId);
+    if (!current) throw new Error(`No board ${boardId}.`);
+    const id = threadId.trim();
+    const from = current.orchestratorThreadId;
+    if (id === from) throw new Error(`Thread ${id} is already board ${boardId}'s orchestrator.`);
+    const other = this.store.boardForOrchestrator(id);
+    if (other) throw new Error(`Thread ${id} already runs board ${other.id} (${other.name}).`);
+    if (this.store.threadLinks(id).some((link) => link.boardId === boardId)) {
+      throw new Error(`Thread ${id} is a ticket thread on board ${boardId}; pick a thread outside the board.`);
+    }
+    const thread = await this.bb.sdk.threads.get({ threadId: id }).catch(() => null);
+    if (!thread) throw new Error(`No thread ${id}.`);
+    if ((thread as { archivedAt?: number | null }).archivedAt != null) throw new Error(`Thread ${id} is archived; unarchive it first.`);
+
+    const engine = this.engine(boardId);
+    const { moved, failed } = moveChildren ? await this.moveChildren(boardId, from, id) : { moved: [], failed: [] };
+    const what = moveChildren ? `; moved ${moved.length} thread${moved.length === 1 ? "" : "s"}${failed.length ? `, ${failed.length} failed` : ""}` : "";
+    this.store.setOrchestrator(boardId, id, `Orchestrator changed from ${from} to ${id}${what}.`);
+    await engine.sweep();
+    this.changed();
+    return { board: engine.summary(), moved, failed };
+  }
+
+  /** Reparents the old orchestrator's children, and the board's leads bb released from it, under `to`. */
+  private async moveChildren(
+    boardId: number,
+    from: string,
+    to: string,
+  ): Promise<{ moved: string[]; failed: { threadId: string; error: string }[] }> {
+    const threads = this.bb.sdk.threads;
+    const ids = new Set<string>();
+    for (const archived of [false, true]) {
+      for (const child of await threads.list({ parentThreadId: from, archived, limit: 200 })) ids.add(child.id);
+    }
+    // Archiving a thread can leave its children without a parent; the board still knows its leads.
+    const leads = [...new Set(this.store.board(boardId).listTickets().map((t) => t.leadThreadId))].filter((id) => !ids.has(id));
+    for (let i = 0; i < leads.length; i += 200) {
+      const batch = leads.slice(i, i + 200);
+      for (const archived of [false, true]) {
+        for (const lead of await threads.list({ threadIds: batch, archived, limit: 200 })) {
+          if (lead.parentThreadId === null || lead.parentThreadId === from) ids.add(lead.id);
+        }
+      }
+    }
+    // Never move the new orchestrator, or a thread above it, under itself.
+    ids.delete(to);
+    const ancestors = await threads
+      .experimental_listAncestors({ threadIds: [to] })
+      .then((result) => result.threads[0]?.ancestorIds ?? [])
+      .catch(() => [] as string[]);
+    for (const id of ancestors) ids.delete(id);
+
+    const moved: string[] = [];
+    const failed: { threadId: string; error: string }[] = [];
+    for (const threadId of ids) {
+      try {
+        await threads.update({ threadId, parentThreadId: to });
+        moved.push(threadId);
+      } catch (error) {
+        this.bb.log.warn(`move thread ${threadId} to ${to}: ${String(error)}`);
+        failed.push({ threadId, error: String(error).slice(0, 300) });
+      }
+    }
+    return { moved, failed };
   }
 
   removeBoard(boardId: number): boolean {
@@ -190,9 +290,18 @@ export class Conductor {
   async ask(
     threadId: string,
     input: Omit<NewDecision, "ticketKey" | "threadId"> & { ticket?: string | null },
-  ): Promise<{ decision: Decision; userName: string }> {
+  ): Promise<{ decision: Decision; withdrawn: PlanRound | null; userName: string }> {
     const engine = await this.engineFor(threadId);
-    return { decision: await engine.ask(threadId, input), userName: engine.store.record().options.userName };
+    return { ...(await engine.ask(threadId, input)), userName: engine.store.record().options.userName };
+  }
+
+  /** From an agent's thread, or from the CLI with `threadId` null. */
+  async withdrawPlan(threadId: string | null, input: { boardId?: number; ticket: string | null; note: string | null }): Promise<PlanRound> {
+    if (threadId) return (await this.engineFor(threadId)).withdrawPlan(threadId, input.ticket, input.note);
+    const boards = this.store.listBoards();
+    const boardId = input.boardId ?? (boards.length === 1 ? boards[0]!.id : undefined);
+    if (boardId === undefined) throw new Error("Several boards exist; pass the board id.");
+    return this.engine(boardId).withdrawPlan(null, input.ticket, input.note);
   }
 
   async reportStage(
@@ -204,6 +313,7 @@ export class Conductor {
       note: string | null;
       prs: PullRequest[] | null;
       milestone: string | null;
+      blockedBy?: string[] | null;
     },
   ): Promise<Ticket> {
     if (threadId) return (await this.engineFor(threadId)).reportStage(threadId, input);
@@ -219,8 +329,18 @@ export class Conductor {
     return this.engine(link.boardId).threadView(threadId);
   }
 
-  decisions(status: "open" | "all", boardId?: number): Decision[] {
-    return this.store.listDecisions({ ...(status === "open" ? { status: "open" as const } : {}), boardId });
+  decisions(status: "open" | "all", boardId?: number, includeDone = false): Decision[] {
+    const decisions = this.store.listDecisions({ ...(status === "open" ? { status: "open" as const } : {}), boardId });
+    return includeDone || status === "all" ? decisions : decisions.filter(this.notDone());
+  }
+
+  /** Done tickets no longer wait on the user: their decisions and rounds leave the inbox and the badge. */
+  private notDone(): (item: { boardId: number; ticketKey: string }) => boolean {
+    const done = new Map<number, Set<string>>();
+    return ({ boardId, ticketKey }) => {
+      if (!done.has(boardId)) done.set(boardId, this.store.getBoard(boardId) ? this.engine(boardId).doneKeys() : new Set());
+      return !done.get(boardId)!.has(ticketKey);
+    };
   }
 
   async answer(id: number, choice: string, note: string | null): Promise<Decision> {
@@ -266,7 +386,17 @@ export class Conductor {
   }
 
   plansWaiting(): PlanRound[] {
-    return this.store.waitingRounds();
+    return this.store.waitingRounds().filter(this.notDone());
+  }
+
+  tellUnblocked(boardId: number, key: string): Promise<Ticket> {
+    const engine = this.engine(boardId);
+    return engine.tellUnblocked(engine.tracker().normalizeKey(key));
+  }
+
+  unarchive(boardId: number, key: string): Promise<Ticket> {
+    const engine = this.engine(boardId);
+    return engine.unarchive(engine.tracker().normalizeKey(key));
   }
 
   planRounds(boardId: number, key: string): PlanRound[] {
@@ -399,6 +529,37 @@ export class Conductor {
     for (const engine of this.engines.values()) engine.dispose();
   }
 
+  /**
+   * The ticket role of a thread that has no Conductor metadata yet, for agent
+   * configuration, which is synchronous and can run before the sweep that
+   * `thread.created` starts has written it. Uses only what is in memory: the
+   * thread's parent and title against the boards and links already stored.
+   * On a match it writes the metadata and starts that board's sweep, so the
+   * ticket, its links and later sessions catch up.
+   */
+  adoptUnlinkedThread(thread: ThreadFacts): ThreadRole | null {
+    const role = ticketRoleOf(thread, {
+      orchestratedBy: (threadId) => {
+        const board = this.store.boardForOrchestrator(threadId);
+        if (!board) return null;
+        const engine = this.engine(board.id);
+        return { boardId: board.id, ticketPattern: engine.ticketPattern(), tracker: engine.tracker() };
+      },
+      ledBy: (threadId) => this.store.threadLinks(threadId).filter((link) => link.role === "lead"),
+    });
+    if (role) void this.writeRole(thread.id, role);
+    return role;
+  }
+
+  private async writeRole(threadId: string, role: ThreadRole): Promise<void> {
+    try {
+      await this.bb.sdk.threads.updatePluginMetadata({ threadId, set: { ...role } });
+    } catch (error) {
+      this.bb.log.warn(`metadata for ${threadId}: ${String(error)}`);
+    }
+    await this.engine(role.boardId).sweep();
+  }
+
   /** A new child of an orchestrator or of a ticket lead may be a ticket or an implementer. */
   async threadCreated(parentThreadId: string | null): Promise<void> {
     if (!parentThreadId) return;
@@ -447,10 +608,13 @@ export class Conductor {
       });
       const out: Record<TableName, number> = { tickets: 0, thread_tickets: 0, decisions: 0, stage_events: 0 };
       for (const table of Object.keys(IMPORT_COLUMNS) as TableName[]) {
-        const rows = (exported.tables[table] ?? []).map((row) => ({
-          board_id: board.id,
-          ...Object.fromEntries(IMPORT_COLUMNS[table].filter((c) => c in row).map((c) => [c, row[c]])),
-        }));
+        const rows = (exported.tables[table] ?? []).map((raw) => {
+          const row = Object.fromEntries(Object.entries(raw).map(([c, v]) => [LEGACY_COLUMNS[c] ?? c, v]));
+          return {
+            board_id: board.id,
+            ...Object.fromEntries(IMPORT_COLUMNS[table].filter((c) => c in row).map((c) => [c, row[c]])),
+          };
+        });
         this.store.insertRows(table, rows);
         out[table] = rows.length;
       }

@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type {
+  BoardEvent,
   Decision,
   PlanMark,
   PlanRound,
@@ -9,6 +10,7 @@ import type {
   Stage,
   StageEvent,
   Ticket,
+  TicketArchive,
 } from "./contract";
 import { boardOptionsSchema, type BoardOptions } from "./options";
 
@@ -111,6 +113,36 @@ export const MIGRATIONS = [
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  `ALTER TABLE tickets ADD COLUMN linear_state_type TEXT`,
+  `ALTER TABLE tickets ADD COLUMN done_at INTEGER`,
+  // The latest archive state per ticket; history goes to stage_events.
+  `CREATE TABLE ticket_archives (
+    board_id INTEGER NOT NULL,
+    ticket_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT,
+    thread_ids_json TEXT NOT NULL DEFAULT '[]',
+    at INTEGER NOT NULL,
+    PRIMARY KEY (board_id, ticket_key)
+  )`,
+  // The plan file's hash when it last differed from an open round's copy.
+  `ALTER TABLE plan_rounds ADD COLUMN file_sha256 TEXT`,
+  `ALTER TABLE tickets ADD COLUMN blocked_by_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE tickets ADD COLUMN blocked_at INTEGER`,
+  // Blocking tickets whose Done the blocked agent was already told about.
+  `ALTER TABLE tickets ADD COLUMN blocked_told_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE tickets RENAME COLUMN linear_url TO tracker_url`,
+  `ALTER TABLE tickets RENAME COLUMN linear_issue_id TO tracker_issue_id`,
+  `ALTER TABLE tickets RENAME COLUMN linear_state TO tracker_state`,
+  `ALTER TABLE tickets RENAME COLUMN linear_state_type TO tracker_state_type`,
+  // Board-level history, such as a change of orchestrator thread.
+  `CREATE TABLE board_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    note TEXT,
+    at INTEGER NOT NULL
+  )`,
 ];
 
 export interface BoardRecord {
@@ -129,9 +161,11 @@ export interface DiscoveredTicket {
   title: string;
   repo: string | null;
   projectId: string | null;
-  linearUrl: string | null;
-  linearIssueId: string | null;
-  linearState: string | null;
+  trackerUrl: string | null;
+  trackerIssueId: string | null;
+  trackerState: string | null;
+  /** Linear's workflow state type: backlog, unstarted, started, completed or canceled. */
+  trackerStateType: string | null;
   leadThreadId: string;
   environmentId: string | null;
   branch: string | null;
@@ -174,9 +208,14 @@ interface TicketRow {
   title: string;
   repo: string | null;
   project_id: string | null;
-  linear_url: string | null;
-  linear_issue_id: string | null;
-  linear_state: string | null;
+  tracker_url: string | null;
+  tracker_issue_id: string | null;
+  tracker_state: string | null;
+  tracker_state_type: string | null;
+  done_at: number | null;
+  blocked_by_json: string;
+  blocked_at: number | null;
+  blocked_told_json: string;
   lead_thread_id: string;
   environment_id: string | null;
   branch: string | null;
@@ -264,11 +303,35 @@ export class Store {
   removeBoard(id: number): boolean {
     return this.db.transaction(() => {
       this.db.prepare(`DELETE FROM plan_marks WHERE round_id IN (SELECT id FROM plan_rounds WHERE board_id = ?)`).run(id);
-      for (const table of ["tickets", "thread_tickets", "decisions", "stage_events", "plan_rounds"]) {
+      for (const table of ["tickets", "thread_tickets", "decisions", "stage_events", "plan_rounds", "board_events"]) {
         this.db.prepare(`DELETE FROM ${table} WHERE board_id = ?`).run(id);
       }
       return this.db.prepare(`DELETE FROM boards WHERE id = ?`).run(id).changes === 1;
     })();
+  }
+
+  /**
+   * Points a board at another orchestrator thread and records it in the
+   * board's history. Tickets, decisions, history and plan rounds are keyed by
+   * the board, so they all stay.
+   */
+  setOrchestrator(id: number, threadId: string, note: string): BoardRecord {
+    return this.db.transaction(() => {
+      const board = this.updateBoard(id, { orchestratorThreadId: threadId });
+      this.db
+        .prepare(`INSERT INTO board_events (board_id, kind, note, at) VALUES (?, 'orchestrator', ?, ?)`)
+        .run(id, note, this.now());
+      return board;
+    })();
+  }
+
+  /** A board's own history, newest first. */
+  boardEvents(boardId: number): BoardEvent[] {
+    return (
+      this.db
+        .prepare(`SELECT kind, note, at FROM board_events WHERE board_id = ? ORDER BY at DESC, id DESC LIMIT 20`)
+        .all(boardId) as BoardEvent[]
+    ).map((row) => ({ kind: row.kind, note: row.note, at: row.at }));
   }
 
   setSweep(boardId: number, error: string | null): void {
@@ -433,7 +496,13 @@ export class Store {
       decidedAt: row.decided_at,
       deliveredAt: row.delivered_at,
       deliveryError: row.delivery_error,
+      fileChanged: row.file_sha256 !== null && row.file_sha256 !== row.sha256,
     };
+  }
+
+  /** Records the plan file's current hash for an open round; the round's own copy stays. */
+  setRoundFileSha(roundId: number, sha256: string | null): void {
+    this.db.prepare(`UPDATE plan_rounds SET file_sha256 = ? WHERE id = ? AND status = 'open'`).run(sha256, roundId);
   }
 
   transaction<T>(fn: () => T): T {
@@ -467,19 +536,21 @@ export class BoardStore {
     this.db.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO tickets (board_id, key, title, repo, project_id, linear_url, linear_issue_id,
-             linear_state, lead_thread_id, environment_id, branch, base, updated_at)
-           VALUES (@boardId, @key, @title, @repo, @projectId, @linearUrl, @linearIssueId,
-             @linearState, @leadThreadId, @environmentId, @branch, @base, @at)
+          `INSERT INTO tickets (board_id, key, title, repo, project_id, tracker_url, tracker_issue_id,
+             tracker_state, tracker_state_type, lead_thread_id, environment_id, branch, base, updated_at)
+           VALUES (@boardId, @key, @title, @repo, @projectId, @trackerUrl, @trackerIssueId,
+             @trackerState, @trackerStateType, @leadThreadId, @environmentId, @branch, @base, @at)
            ON CONFLICT(board_id, key) DO UPDATE SET
              title = excluded.title, repo = excluded.repo, project_id = excluded.project_id,
-             linear_url = COALESCE(excluded.linear_url, tickets.linear_url),
-             linear_issue_id = COALESCE(excluded.linear_issue_id, tickets.linear_issue_id),
-             linear_state = COALESCE(excluded.linear_state, tickets.linear_state),
+             tracker_url = COALESCE(excluded.tracker_url, tickets.tracker_url),
+             tracker_issue_id = COALESCE(excluded.tracker_issue_id, tickets.tracker_issue_id),
+             tracker_state = COALESCE(excluded.tracker_state, tickets.tracker_state),
+             tracker_state_type = COALESCE(excluded.tracker_state_type, tickets.tracker_state_type),
              lead_thread_id = excluded.lead_thread_id, environment_id = excluded.environment_id,
              branch = excluded.branch, base = excluded.base,
              updated_at = CASE WHEN tickets.title IS excluded.title AND tickets.branch IS excluded.branch
-               AND tickets.base IS excluded.base AND tickets.linear_state IS excluded.linear_state
+               AND tickets.base IS excluded.base AND tickets.tracker_state IS excluded.tracker_state
+               AND tickets.tracker_state_type IS excluded.tracker_state_type
                THEN tickets.updated_at ELSE excluded.updated_at END`,
         )
         .run({ ...found, implementerThreadIds: undefined, boardId: this.boardId, at });
@@ -522,9 +593,10 @@ export class BoardStore {
     key: string;
     threadId: string;
     title: string | null;
-    linearUrl: string | null;
-    linearIssueId: string | null;
-    linearState: string | null;
+    trackerUrl: string | null;
+    trackerIssueId: string | null;
+    trackerState: string | null;
+    trackerStateType: string | null;
   }): void {
     const [link] = this.threadTickets(input.threadId);
     if (!link) throw new Error(`Thread ${input.threadId} is not on the board.`);
@@ -532,14 +604,15 @@ export class BoardStore {
     this.db.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO tickets (board_id, key, title, repo, project_id, linear_url, linear_issue_id, linear_state,
-             lead_thread_id, environment_id, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO tickets (board_id, key, title, repo, project_id, tracker_url, tracker_issue_id, tracker_state,
+             tracker_state_type, lead_thread_id, environment_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(board_id, key) DO UPDATE SET
              title = COALESCE(excluded.title, tickets.title),
-             linear_url = COALESCE(excluded.linear_url, tickets.linear_url),
-             linear_issue_id = COALESCE(excluded.linear_issue_id, tickets.linear_issue_id),
-             linear_state = COALESCE(excluded.linear_state, tickets.linear_state)`,
+             tracker_url = COALESCE(excluded.tracker_url, tickets.tracker_url),
+             tracker_issue_id = COALESCE(excluded.tracker_issue_id, tickets.tracker_issue_id),
+             tracker_state = COALESCE(excluded.tracker_state, tickets.tracker_state),
+             tracker_state_type = COALESCE(excluded.tracker_state_type, tickets.tracker_state_type)`,
         )
         .run(
           this.boardId,
@@ -547,9 +620,10 @@ export class BoardStore {
           input.title ?? input.key,
           home.repo,
           home.project_id,
-          input.linearUrl,
-          input.linearIssueId,
-          input.linearState,
+          input.trackerUrl,
+          input.trackerIssueId,
+          input.trackerState,
+          input.trackerStateType,
           home.lead_thread_id,
           home.environment_id,
           this.now(),
@@ -573,8 +647,32 @@ export class BoardStore {
     return row ? this.toTicket(row) : null;
   }
 
-  linearIssueId(key: string): string | null {
-    return this.row(key)?.linear_issue_id ?? null;
+  setTrackerState(key: string, stateName: string | null, stateType: string | null): void {
+    this.db
+      .prepare(`UPDATE tickets SET tracker_state = ?, tracker_state_type = ? WHERE board_id = ? AND key = ?`)
+      .run(stateName, stateType, this.boardId, key);
+  }
+
+  setTrackerLink(key: string, url: string | null, issueId: string | null): void {
+    this.db
+      .prepare(
+        `UPDATE tickets SET tracker_url = COALESCE(?, tracker_url), tracker_issue_id = COALESCE(?, tracker_issue_id)
+         WHERE board_id = ? AND key = ?`,
+      )
+      .run(url, issueId, this.boardId, key);
+  }
+
+  trackerIssueId(key: string): string | null {
+    return this.row(key)?.tracker_issue_id ?? null;
+  }
+
+  clearTrackerFields(): void {
+    this.db
+      .prepare(
+        `UPDATE tickets SET tracker_url = NULL, tracker_issue_id = NULL, tracker_state = NULL, tracker_state_type = NULL
+         WHERE board_id = ?`,
+      )
+      .run(this.boardId);
   }
 
   private row(key: string): TicketRow | undefined {
@@ -590,9 +688,19 @@ export class BoardStore {
     note: string | null;
     prs: PullRequest[] | null;
     milestone: string | null;
+    blockedBy?: string[] | null;
   }): void {
     const at = this.now();
     this.db.transaction(() => {
+      // A Blocked report sets what the ticket waits on; any other stage clears it.
+      if (input.stage !== null) {
+        const blocked = input.stage === "blocked";
+        this.db
+          .prepare(
+            `UPDATE tickets SET blocked_by_json = ?, blocked_at = ?, blocked_told_json = '[]' WHERE board_id = ? AND key = ?`,
+          )
+          .run(JSON.stringify(blocked ? (input.blockedBy ?? []) : []), blocked ? at : null, this.boardId, input.ticketKey);
+      }
       this.db
         .prepare(
           `UPDATE tickets SET reported_stage = COALESCE(?, reported_stage),
@@ -619,6 +727,72 @@ export class BoardStore {
     })();
   }
 
+  /** Records the first time the board sees the ticket Done, or clears it when the ticket leaves Done. */
+  blockedTold(ticketKey: string): string[] {
+    return JSON.parse(this.row(ticketKey)?.blocked_told_json ?? "[]") as string[];
+  }
+
+  setBlockedTold(ticketKey: string, keys: string[]): void {
+    this.db.prepare(`UPDATE tickets SET blocked_told_json = ? WHERE board_id = ? AND key = ?`).run(JSON.stringify(keys), this.boardId, ticketKey);
+  }
+
+  /** The ticket's latest history entry after a time, for showing how a blocking ticket moved. */
+  latestEvent(ticketKey: string, after: number): StageEvent | null {
+    return this.stageEvents(ticketKey).find((e) => e.at >= after && e.kind === "stage") ?? null;
+  }
+
+  setDone(ticketKey: string, done: boolean, note: string | null): void {
+    const row = this.row(ticketKey);
+    if (!row || (row.done_at !== null) === done) return;
+    const at = this.now();
+    this.db.transaction(() => {
+      // A Done report already sits in the history; only an inferred Done gets an entry.
+      const reportedAt = done && row.reported_stage === "done" ? row.reported_at : null;
+      this.db
+        .prepare(`UPDATE tickets SET done_at = ? WHERE board_id = ? AND key = ?`)
+        .run(done ? (reportedAt ?? at) : null, this.boardId, ticketKey);
+      if (done && reportedAt === null) this.addEvent(ticketKey, "done", note, at);
+    })();
+  }
+
+  archiveState(ticketKey: string): TicketArchive | null {
+    const row = this.db
+      .prepare(`SELECT state, reason, thread_ids_json, at FROM ticket_archives WHERE board_id = ? AND ticket_key = ?`)
+      .get(this.boardId, ticketKey) as
+      | { state: TicketArchive["state"]; reason: string | null; thread_ids_json: string; at: number }
+      | undefined;
+    return row ? { state: row.state, reason: row.reason, threadIds: JSON.parse(row.thread_ids_json), at: row.at } : null;
+  }
+
+  /** Saves the archive state; archived and unarchived also go into the ticket's history. */
+  setArchiveState(
+    ticketKey: string,
+    state: TicketArchive["state"],
+    reason: string | null,
+    threadIds: string[],
+    note: string | null = null,
+    at = this.now(),
+  ): void {
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO ticket_archives (board_id, ticket_key, state, reason, thread_ids_json, at) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(board_id, ticket_key) DO UPDATE SET state = excluded.state, reason = excluded.reason,
+             thread_ids_json = excluded.thread_ids_json,
+             at = CASE WHEN ticket_archives.state IS excluded.state AND ticket_archives.reason IS excluded.reason
+               THEN ticket_archives.at ELSE excluded.at END`,
+        )
+        .run(this.boardId, ticketKey, state, reason, JSON.stringify(threadIds), at);
+      if (state !== "kept") this.addEvent(ticketKey, state, note, at);
+    })();
+  }
+
+  private addEvent(ticketKey: string, stage: string, note: string | null, at: number): void {
+    this.db
+      .prepare(`INSERT INTO stage_events (board_id, ticket_key, stage, note, thread_id, at) VALUES (?, ?, ?, ?, NULL, ?)`)
+      .run(this.boardId, ticketKey, stage, note, at);
+  }
+
   stageEvents(ticketKey: string): StageEvent[] {
     return (
       this.db
@@ -628,7 +802,8 @@ export class BoardStore {
         )
         .all(this.boardId, ticketKey) as { stage: string; note: string | null; thread_id: string | null; at: number }[]
     ).map((row) => ({
-      stage: row.stage === "note" ? null : (row.stage as Stage),
+      kind: row.stage === "archived" || row.stage === "unarchived" ? row.stage : "stage",
+      stage: row.stage === "note" || row.stage === "archived" || row.stage === "unarchived" ? null : (row.stage as Stage),
       note: row.note,
       threadId: row.thread_id,
       at: row.at,
@@ -723,8 +898,9 @@ export class BoardStore {
       title: row.title,
       repo: row.repo,
       projectId: row.project_id,
-      linearUrl: row.linear_url,
-      linearState: row.linear_state,
+      trackerUrl: row.tracker_url,
+      trackerState: row.tracker_state,
+      trackerStateType: row.tracker_state_type,
       leadThreadId: row.lead_thread_id,
       implementerThreadIds: implementers,
       environmentId: row.environment_id,
@@ -742,6 +918,11 @@ export class BoardStore {
       openReview: null,
       openDecisions: counts.open,
       blockingDecisions: counts.blocking,
+      blockedBy: JSON.parse(row.blocked_by_json) as string[],
+      blockedAt: row.blocked_at,
+      blockers: [],
+      doneAt: row.done_at,
+      archive: this.archiveState(row.key),
       updatedAt: row.updated_at,
     };
   }
@@ -764,6 +945,7 @@ interface PlanRoundRow {
   decided_at: number | null;
   delivered_at: number | null;
   delivery_error: string | null;
+  file_sha256: string | null;
 }
 
 interface PlanMarkRow {

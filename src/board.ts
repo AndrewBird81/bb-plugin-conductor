@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
@@ -15,14 +15,19 @@ import {
   type Role,
   type Stage,
   type Ticket,
+  type Blocker,
+  type TicketArchive,
   type TicketDetail,
 } from "./contract";
+import { ticketBlocker, workspaceBlocker } from "./archive";
 import { discoverTickets } from "./discovery";
-import { compileRegex, DEFAULT_TICKET_PATTERN, milestoneFor, type BoardOptions } from "./options";
-import { linearIssue, linearResolve, startCodeReview, type LinkedReview } from "./peers";
+import type { Gh, Landings } from "./github";
+import { compileRegex, defaultTicketPattern, milestoneFor, type BoardOptions } from "./options";
+import { startCodeReview, type LinkedReview } from "./peers";
 import { checkPlanPath, PLAN_MAX_BYTES } from "./plans";
 import { decideStage } from "./stages";
 import type { BoardStore, NewDecision } from "./store";
+import { trackerFor, type IssueTracker } from "./trackers";
 
 export class NotTicketThreadError extends Error {
   constructor(threadId: string) {
@@ -45,15 +50,10 @@ type WaitingReview = Review & { ticketKey: string };
 /** Facts gathered from bb and other plugins; refreshed by sweeps and thread events. */
 interface Facts {
   statuses: Map<string, string>;
+  /** Each ticket thread's workspace and archive time. */
+  threads: Map<string, { environmentId: string | null; archivedAt: number | null }>;
   reviews: WaitingReview[];
 }
-
-/** Reported stages (or none) in which a plan can still be waiting for review. */
-const PLANNING_STAGES = new Set<Stage | null>([null, "planning", "plan-review"]);
-
-/** Whether `text` names the ticket `key` whole: ABC-1 is not in abc-12. */
-const namesKey = (text: string | null, key: string) =>
-  !!text && new RegExp(`(?<![a-z0-9])${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "i").test(text);
 
 /**
  * How long after activity on a ticket thread the board re-reads rounds. Code
@@ -69,7 +69,8 @@ const isRunning = (status: string | undefined) =>
 /** One board: discovery, facts and stages for the threads under its orchestrator. */
 export class BoardEngine {
   private sweeping: Promise<void> | null = null;
-  private facts: Facts = { statuses: new Map(), reviews: [] };
+  private archiving: Promise<void> | null = null;
+  private facts: Facts = { statuses: new Map(), threads: new Map(), reviews: [] };
   private reviewsReadAt = 0;
   private activityRead: ReturnType<typeof setTimeout> | null = null;
   private activityAt = 0;
@@ -83,6 +84,8 @@ export class BoardEngine {
     /** Code Review Workspace's reviews; a read without a valid answer turns its integration off. */
     private readonly codeReviews: () => Promise<LinkedReview[]>,
     private readonly onChange: () => void,
+    private readonly landings: Landings,
+    private readonly gh: Gh,
   ) {}
 
   get boardId(): number {
@@ -93,10 +96,27 @@ export class BoardEngine {
     const board = this.store.record();
     return {
       orchestratorThreadId: board.orchestratorThreadId,
-      ticketPattern: compileRegex(board.options.ticketPattern, DEFAULT_TICKET_PATTERN),
+      ticketPattern: compileRegex(board.options.ticketPattern, defaultTicketPattern(board.options.issueTracker)),
       plansDir: board.options.plansDir.trim() || null,
       options: board.options,
     };
+  }
+
+  /** The board's current title pattern for ticket keys. */
+  ticketPattern(): RegExp {
+    return this.config().ticketPattern;
+  }
+
+  /** Built from the current options on each use, so a settings change applies on the next call. */
+  tracker(): IssueTracker {
+    return trackerFor(this.config().options, { bb: this.bb, gh: this.gh, integrations: this.integrations });
+  }
+
+  /** Issue data from the old tracker would be wrong for the new one. */
+  async trackerChanged(): Promise<void> {
+    // A sweep still running on the old tracker would write its data back after the clear.
+    if (this.sweeping) await this.sweeping;
+    this.store.clearTrackerFields();
   }
 
   /** Runs one discovery and facts sweep; concurrent callers share it. */
@@ -110,12 +130,16 @@ export class BoardEngine {
   private async runSweep(): Promise<void> {
     const { orchestratorThreadId, ticketPattern } = this.config();
     const root = this.store.root;
+    const tracker = this.tracker();
     try {
-      const result = await discoverTickets(this.bb, this.store, orchestratorThreadId, ticketPattern, {
-        linear: this.integrations().linear,
-      });
+      const result = await discoverTickets(this.bb, this.store, orchestratorThreadId, ticketPattern, tracker);
+      await this.refreshTrackerStates(tracker, result.bound);
       await this.refreshFacts();
-      root.setSweep(this.boardId, result.warning);
+      this.trackDone();
+      await this.tellUnblockedAgents();
+      this.syncArchives();
+      await this.archiveDone();
+      root.setSweep(this.boardId, result.warning ?? tracker.warning);
     } catch (error) {
       this.bb.log.warn(`sweep board ${this.boardId}: ${String(error)}`);
       root.setSweep(this.boardId, String(error).slice(0, 500));
@@ -135,15 +159,57 @@ export class BoardEngine {
   private async refreshFacts(): Promise<void> {
     const ids = this.ticketThreadIds();
     const statuses = new Map<string, string>();
+    const threads: Facts["threads"] = new Map();
     for (let i = 0; i < ids.length; i += 200) {
       const batch = ids.slice(i, i + 200);
       for (const thread of await this.bb.sdk.threads.list({ threadIds: batch, limit: 200 })) {
         statuses.set(thread.id, thread.status);
+        threads.set(thread.id, { environmentId: thread.environmentId ?? null, archivedAt: thread.archivedAt ?? null });
       }
     }
     this.facts.statuses = statuses;
+    this.facts.threads = threads;
     await this.refreshReviews();
-    await this.inferPlanRounds(this.store.listTickets());
+    this.withdrawFolderRounds(this.store.listTickets());
+    await this.checkSubmittedPlans(this.store.listTickets());
+    await this.refreshLandings(this.store.listTickets());
+  }
+
+  /**
+   * Tickets without a thread binding of their own, looked up by key in their lead's tracker scope.
+   * Finished tickets are skipped so a long-lived board does not re-read every closed issue each sweep.
+   */
+  private async refreshTrackerStates(tracker: IssueTracker, bound: Set<string>): Promise<void> {
+    const byLead = new Map<string, { projectId: string | null; keys: string[] }>();
+    for (const t of this.store.listTickets()) {
+      if (bound.has(t.key) || this.finished(t)) continue;
+      const group = byLead.get(t.leadThreadId) ?? { projectId: t.projectId, keys: [] };
+      group.keys.push(t.key);
+      byLead.set(t.leadThreadId, group);
+    }
+    for (const [threadId, { projectId, keys }] of byLead) {
+      for (let i = 0; i < keys.length; i += 24) {
+        for (const issue of (await tracker.resolve(keys.slice(i, i + 24), { threadId, projectId })).values()) {
+          this.store.setTrackerState(issue.key, issue.stateName, issue.stateType);
+          // GitHub has no thread bindings, so this is where its tickets get their issue link.
+          if (tracker.id === "github") this.store.setTrackerLink(issue.key, issue.url, issue.issueId);
+        }
+      }
+    }
+  }
+
+  private finished(ticket: Ticket): boolean {
+    if (ticket.trackerStateType !== "completed" && ticket.trackerStateType !== "canceled") return false;
+    const { stage, archive } = this.withStage(ticket, false);
+    return stage === "done" || archive?.state === "archived";
+  }
+
+  /** Asks GitHub about tickets that are In milestone by their PRs. */
+  private async refreshLandings(tickets: Ticket[]): Promise<void> {
+    for (const ticket of tickets) {
+      const stage = this.withStage(ticket).stage;
+      if (stage === "in-milestone") await this.landings.refresh(ticket.prs);
+    }
   }
 
   /**
@@ -228,6 +294,8 @@ export class BoardEngine {
    */
   private assignReviews(reviews: LinkedReview[]): WaitingReview[] {
     const tickets = this.store.listTickets();
+    const tracker = this.tracker();
+    const names = (branch: string | null, key: string) => !!branch && tracker.matchesBranch(key, branch);
     return reviews.flatMap(({ threadIds, environmentId, branch, ...review }) => {
       const linked = threadIds
         .flatMap((id) => this.store.threadTickets(id))
@@ -236,14 +304,14 @@ export class BoardEngine {
         (t) =>
           environmentId &&
           t.environmentId === environmentId &&
-          ((branch && t.branch === branch) || namesKey(branch, t.key)),
+          ((branch && t.branch === branch) || names(branch, t.key)),
       );
-      const fromFolder = inFolder.length > 1 ? inFolder.filter((t) => namesKey(branch, t.key)) : inFolder;
+      const fromFolder = inFolder.length > 1 ? inFolder.filter((t) => names(branch, t.key)) : inFolder;
       const candidates = linked.length > 0 ? linked : fromFolder;
       if (candidates.length === 0) return [];
       // A PR's branch is its head, so a stacked PR goes by its own branch, not the base naming the ticket below.
       const ticket =
-        candidates.find((t) => namesKey(branch, t.key)) ??
+        candidates.find((t) => names(branch, t.key)) ??
         candidates.find((t) => branch && t.branch === branch) ??
         candidates[0]!;
       return [{ ...review, ticketKey: ticket.key }];
@@ -251,54 +319,28 @@ export class BoardEngine {
   }
 
   /**
-   * The plans-folder fallback for agents that do not submit their plan: a
-   * `<date>-<key>-<slug>.md` file, no PRs and no commits past the base, and
-   * the lead idle opens a round from the file. A changed file opens the next
-   * round; a reply in the lead thread closes an open inferred round, since the
-   * user answered there instead.
+   * Plans reach the user only when the agent submits them. Rounds an older
+   * version opened from the plans folder on its own are withdrawn.
    */
-  private async inferPlanRounds(tickets: Ticket[]): Promise<void> {
-    const dir = this.config().plansDir;
-    if (!dir) return;
-    let files: string[];
-    try {
-      files = (await readdir(dir)).filter((name) => name.endsWith(".md"));
-    } catch {
-      return;
-    }
+  private withdrawFolderRounds(tickets: Ticket[]): void {
     for (const ticket of tickets) {
-      const latest = this.store.planRounds(ticket.key)[0] ?? null;
-      // Only a ticket still planning can be waiting on a plan; a stale inferred round closes.
-      const planning = ticket.prs.length === 0 && PLANNING_STAGES.has(ticket.reportedStage);
-      if (!planning) {
-        if (latest?.status === "open" && latest.source === "inferred") this.store.root.closeRound(latest.id, "withdrawn");
-        continue;
-      }
-      const tag = `-${ticket.key.toLowerCase().replace(/-/g, "")}-`;
-      const file = files.filter((name) => name.includes(tag)).sort().at(-1);
-      if (!file) continue;
-      try {
-        if (latest?.status === "open" && latest.source === "inferred") {
-          const repliedAt = await this.lastReplyAt(ticket.leadThreadId);
-          if (repliedAt !== null && repliedAt > latest.submittedAt) this.store.root.closeRound(latest.id, "withdrawn");
-        }
-        if (isRunning(this.facts.statuses.get(ticket.leadThreadId))) continue;
-        const content = await readFile(join(dir, file), "utf8");
-        const sha256 = createHash("sha256").update(content).digest("hex");
-        if (latest?.sha256 === sha256) continue;
-        if (!(await this.noCommits(ticket.environmentId))) continue;
-        this.store.openRound({
-          ticketKey: ticket.key,
-          threadId: ticket.leadThreadId,
-          path: join(dir, file),
-          content,
-          sha256,
-          source: "inferred",
-          summary: null,
-        });
-      } catch (error) {
-        this.bb.log.warn(`plan round ${ticket.key}: ${String(error)}`);
-      }
+      const open = this.store.planRounds(ticket.key).find((r) => r.status === "open");
+      if (open?.source === "inferred") this.closeOpenRound(ticket.key, null, "found in the plans folder, never submitted");
+    }
+  }
+
+  /** The newest `<date>-<key>-<slug>.md` file for the ticket in the plans folder: a draft until the agent submits it. */
+  private async draftPlan(key: string): Promise<{ path: string; modifiedAt: number } | null> {
+    const dir = this.config().plansDir;
+    if (!dir) return null;
+    try {
+      const tracker = this.tracker();
+      const file = (await readdir(dir)).filter((name) => name.endsWith(".md") && tracker.matchesPlanFile(key, name)).sort().at(-1);
+      if (!file) return null;
+      const path = join(dir, file);
+      return { path, modifiedAt: (await stat(path)).mtimeMs };
+    } catch {
+      return null;
     }
   }
 
@@ -312,6 +354,30 @@ export class BoardEngine {
     input: { path: string; ticket: string | null; summary: string | null },
   ): Promise<{ round: PlanRound; ticket: Ticket }> {
     const ticketKey = await this.ticketFor(threadId, input.ticket);
+    // A plan sent while questions are open would be reviewed before the answers are in it.
+    const open = this.store.listDecisions({ ticketKey, status: "open" });
+    if (open.length > 0) {
+      throw new Error(
+        `${ticketKey} has open decisions (${open.map((d) => d.ref).join(", ")}). Wait for the answers, fold them into the plan, then submit it.`,
+      );
+    }
+    const { path, content } = await this.readPlan(threadId, input.path);
+    const round = this.store.openRound({
+      ticketKey,
+      threadId,
+      path,
+      content,
+      sha256: createHash("sha256").update(content).digest("hex"),
+      source: "submitted",
+      summary: input.summary,
+    });
+    this.store.reportStage({ ticketKey, threadId, stage: "plan-review", note: input.summary, prs: null, milestone: null });
+    this.changed();
+    return { round, ticket: this.withStage(this.store.getTicket(ticketKey)!) };
+  }
+
+  /** Reads a plan file on the agent's own machine, confined to its workspace, the plans folder or its storage. */
+  private async readPlan(threadId: string, requested: string): Promise<{ path: string; content: string }> {
     const thread = await this.bb.sdk.threads.get({ threadId });
     const environmentId = (thread as { environmentId?: string | null }).environmentId ?? null;
     const environment = environmentId
@@ -319,7 +385,7 @@ export class BoardEngine {
       : null;
     const storage = await this.bb.sdk.threads.storageLocation({ threadId }).catch(() => null);
     const plansDir = this.config().plansDir;
-    const checked = checkPlanPath(input.path, [environment?.path, storage?.storageRootPath, plansDir]);
+    const checked = checkPlanPath(requested, [environment?.path, storage?.storageRootPath, plansDir]);
     if (!checked.ok) throw new Error(checked.reason);
     const hostId =
       checked.root === plansDir
@@ -331,45 +397,21 @@ export class BoardEngine {
     const { content: raw, contentEncoding, sizeBytes } = file as { content: string; contentEncoding?: string; sizeBytes?: number };
     if ((sizeBytes ?? raw.length) > PLAN_MAX_BYTES) throw new Error("The plan is larger than 1 MB.");
     const content = contentEncoding === "base64" ? Buffer.from(raw, "base64").toString("utf8") : raw;
-    const round = this.store.openRound({
-      ticketKey,
-      threadId,
-      path: checked.path,
-      content,
-      sha256: createHash("sha256").update(content).digest("hex"),
-      source: "submitted",
-      summary: input.summary,
-    });
-    this.store.reportStage({ ticketKey, threadId, stage: "plan-review", note: input.summary, prs: null, milestone: null });
-    this.changed();
-    return { round, ticket: this.withStage(this.store.getTicket(ticketKey)!) };
+    return { path: checked.path, content };
   }
 
-  private async lastReplyAt(threadId: string): Promise<number | null> {
-    const orchestrator = this.config().orchestratorThreadId;
-    const events = await this.bb.sdk.threads.events.list({
-      threadId,
-      order: "desc",
-      limit: "50",
-      types: ["client/turn/requested"] as never,
-    });
-    for (const event of events) {
-      const data = (event.data ?? {}) as { initiator?: string; senderThreadId?: string | null; source?: string };
-      const fromUser = data.initiator === "user" && !data.senderThreadId && data.source !== "spawn";
-      if (fromUser || data.senderThreadId === orchestrator) return event.createdAt;
-    }
-    return null;
-  }
-
-  private async noCommits(environmentId: string | null): Promise<boolean> {
-    if (!environmentId) return true;
-    try {
-      const status = (await this.bb.sdk.environments.status({ environmentId })) as {
-        mergeBase?: { aheadCount?: number } | null;
-      };
-      return (status.mergeBase?.aheadCount ?? 0) === 0;
-    } catch {
-      return true;
+  /** Notes when a submitted plan's file changed after it was sent; the round keeps the copy the user reviews. */
+  private async checkSubmittedPlans(tickets: Ticket[]): Promise<void> {
+    for (const ticket of tickets) {
+      const round = ticket.planRound;
+      if (round?.status !== "open" || round.source !== "submitted") continue;
+      try {
+        const { content } = await this.readPlan(round.threadId, round.path);
+        const sha256 = createHash("sha256").update(content).digest("hex");
+        this.store.root.setRoundFileSha(round.id, sha256 === round.sha256 ? null : sha256);
+      } catch {
+        // A moved or unreadable file leaves the round as it was.
+      }
     }
   }
 
@@ -377,14 +419,11 @@ export class BoardEngine {
   async threadStatusChanged(threadId: string, status: string): Promise<void> {
     if (this.store.threadTickets(threadId).length === 0) return;
     this.facts.statuses.set(threadId, status);
-    if (!isRunning(status)) {
-      const leading = this.store.listTickets().filter((t) => t.leadThreadId === threadId);
-      if (leading.length > 0) await this.inferPlanRounds(leading);
-    }
     this.changed();
   }
 
-  private withStage(ticket: Ticket): Ticket {
+  /** `blockers` is filled in only at the top level, so tickets blocking each other cannot recurse. */
+  private withStage(ticket: Ticket, blockers = true): Ticket {
     const plan = ticket.planRound;
     const planRound = plan && ["open", "approved", "changes_requested"].includes(plan.status) ? plan.status : null;
     // A round waiting on the user outranks one already with the agent.
@@ -400,12 +439,16 @@ export class BoardEngine {
       reportedAfterReview: (ticket.reportedAt ?? 0) > (review?.since ?? Infinity),
       planRound: planRound as "open" | "approved" | "changes_requested" | null,
       agentRunning: running,
+      trackerDone: ticket.trackerStateType === "completed",
+      landed: this.landings.landed(ticket.prs),
     });
     return {
       ...ticket,
       milestone: ticket.milestone ?? milestoneFor(this.config().options, ticket.base),
       stage: decision.stage,
       stageSource: decision.source,
+      archive: this.archiveView(ticket),
+      blockers: blockers ? this.blockersOf(ticket) : [],
       openReview: review
         ? {
             targetKey: review.targetKey,
@@ -417,27 +460,315 @@ export class BoardEngine {
     };
   }
 
+  private ticketThreads(ticket: Ticket): string[] {
+    return [ticket.leadThreadId, ...ticket.implementerThreadIds];
+  }
+
+  /** The stored archive state, corrected by what bb says now: threads archived or unarchived by hand. */
+  private archiveView(ticket: Ticket): TicketArchive | null {
+    const stored = ticket.archive;
+    const ids = this.ticketThreads(ticket);
+    const threads = ids.map((id) => this.facts.threads.get(id));
+    if (threads.some((t) => t === undefined)) return stored;
+    const archivedAt = threads.map((t) => t!.archivedAt);
+    const all = archivedAt.every((at) => at !== null);
+    if (stored?.state === "archived" && !all) return { state: "unarchived", reason: null, threadIds: stored.threadIds, at: stored.at };
+    if (all && stored?.state !== "archived") {
+      return { state: "archived", reason: null, threadIds: ids, at: Math.max(...(archivedAt as number[])) };
+    }
+    return stored;
+  }
+
+  private blockersOf(ticket: Ticket): Blocker[] {
+    if (ticket.reportedStage !== "blocked" || ticket.blockedAt === null) return [];
+    const told = new Set(this.store.blockedTold(ticket.key));
+    return ticket.blockedBy.map((key) => {
+      const other = this.store.getTicket(key);
+      if (!other) return { key, onBoard: false, stage: null, moved: null, told: told.has(key) };
+      const event = this.store.latestEvent(key, ticket.blockedAt!);
+      return {
+        key,
+        onBoard: true,
+        stage: this.withStage(other, false).stage,
+        moved: event ? { stage: event.stage, note: event.note, at: event.at } : null,
+        told: told.has(key),
+      };
+    });
+  }
+
+  /** Tells a Blocked ticket's lead which tickets it waits on are Done now. */
+  async tellUnblocked(key: string): Promise<Ticket> {
+    const stored = this.store.getTicket(key);
+    if (!stored) throw new Error(`No ticket ${key} on the board.`);
+    const ticket = this.withStage(stored);
+    if (ticket.stage !== "blocked") throw new Error(`${key} is not Blocked.`);
+    const done = ticket.blockers.filter((b) => b.stage === "done").map((b) => b.key);
+    if (done.length === 0) throw new Error(`Nothing ${key} waits on is Done yet.`);
+    const waiting = ticket.blockers.filter((b) => b.stage !== "done").map((b) => b.key);
+    const text =
+      `[conductor] ${done.join(", ")} ${done.length === 1 ? "is" : "are"} Done.` +
+      (waiting.length > 0
+        ? ` ${key} still waits on ${waiting.join(", ")}.`
+        : ` You can continue ${key}; report your next stage when you resume.`);
+    await this.bb.sdk.threads.send({
+      threadId: ticket.leadThreadId,
+      mode: "auto",
+      originPluginId: this.bb.pluginId,
+      input: [{ type: "text", text, mentions: [] }],
+    });
+    this.store.setBlockedTold(key, [...new Set([...this.store.blockedTold(key), ...done])]);
+    this.changed();
+    return this.withStage(this.store.getTicket(key)!);
+  }
+
+  /** With the board's setting on, tells each Blocked agent once every ticket it waits on is Done. */
+  private async tellUnblockedAgents(): Promise<void> {
+    if (!this.store.record().options.tellBlockedAgents) return;
+    for (const ticket of this.store.listTickets().map((t) => this.withStage(t))) {
+      const { blockers } = ticket;
+      if (ticket.stage !== "blocked" || blockers.length === 0) continue;
+      if (!blockers.every((b) => b.stage === "done") || blockers.every((b) => b.told)) continue;
+      await this.tellUnblocked(ticket.key).catch((error: unknown) =>
+        this.bb.log.warn(`tell ${ticket.key} unblocked: ${String(error).slice(0, 300)}`),
+      );
+    }
+  }
+
+  /** Records when tickets become Done, with a history entry for an inferred Done. */
+  private trackDone(tickets = this.store.listTickets()): void {
+    const { label } = this.tracker();
+    for (const stored of tickets) {
+      const ticket = this.withStage(stored);
+      const why =
+        ticket.stageSource === "reported"
+          ? null
+          : ticket.trackerStateType === "completed"
+            ? `${label} has it completed`
+            : "Its PRs reached the default branch";
+      this.store.setDone(ticket.key, ticket.stage === "done", why);
+    }
+  }
+
+  /** Writes archiving or unarchiving done in bb by hand into Done tickets' history. */
+  private syncArchives(): void {
+    for (const ticket of this.store.listTickets().map((t) => this.withStage(t))) {
+      const view = ticket.archive;
+      const stored = this.store.archiveState(ticket.key);
+      if (ticket.stage !== "done" || !view || view.state === "kept" || view.state === stored?.state) continue;
+      const note = `${view.state === "archived" ? "Archived" : "Unarchived"} in bb`;
+      this.store.setArchiveState(ticket.key, view.state, null, view.threadIds, note, view.state === "archived" ? view.at : undefined);
+    }
+  }
+
+  /**
+   * With the board's setting on, archives Done tickets whose threads are safe
+   * to retire. Tickets that share a lead or a worktree go together, so one
+   * that is not Done keeps the others; the reason shows on each.
+   */
+  private archiveDone(): Promise<void> {
+    this.archiving ??= this.runArchive().finally(() => {
+      this.archiving = null;
+    });
+    return this.archiving;
+  }
+
+  private async runArchive(): Promise<void> {
+    if (!this.store.record().options.archiveDoneThreads) return;
+    const tickets = this.store.listTickets().map((t) => this.withStage(t));
+    const done = new Set<string>();
+    for (const ticket of tickets) {
+      if (done.has(ticket.key) || ticket.stage !== "done" || ticket.archive?.state === "archived" || ticket.archive?.state === "unarchived") continue;
+      const group = this.archiveGroup(ticket, tickets);
+      for (const t of group) done.add(t.key);
+      const reason = await this.archiveBlocker(ticket, group);
+      if (reason) {
+        for (const t of group) {
+          if (t.stage === "done" && t.archive?.state !== "archived" && t.archive?.state !== "unarchived") {
+            this.store.setArchiveState(t.key, "kept", reason, []);
+          }
+        }
+        continue;
+      }
+      await this.archiveThreads(group);
+    }
+  }
+
+  /** The ticket plus every ticket it shares a lead or a worktree with, transitively. */
+  private archiveGroup(ticket: Ticket, tickets: Ticket[]): Ticket[] {
+    const envs = (t: Ticket) =>
+      this.ticketThreads(t)
+        .map((id) => this.facts.threads.get(id))
+        .filter((f) => f && f.archivedAt === null && f.environmentId)
+        .map((f) => f!.environmentId!);
+    const group = [ticket];
+    for (let i = 0; i < group.length; i += 1) {
+      const current = group[i]!;
+      const mine = new Set(envs(current));
+      for (const other of tickets) {
+        if (group.includes(other) || other.archive?.state === "archived") continue;
+        if (other.leadThreadId === current.leadThreadId || envs(other).some((env) => mine.has(env))) group.push(other);
+      }
+    }
+    return group;
+  }
+
+  private async archiveBlocker(ticket: Ticket, group: Ticket[]): Promise<string | null> {
+    for (const other of group) {
+      if (other === ticket) continue;
+      const how = other.leadThreadId === ticket.leadThreadId ? "lead also works" : "workspace shared with";
+      if (other.stage !== "done") return `${how} ${other.key}`;
+      if (other.archive?.state === "unarchived") return `${how} ${other.key}, which was unarchived`;
+    }
+    const orchestrator = this.store.record().orchestratorThreadId;
+    const ids = new Set(group.flatMap((t) => this.ticketThreads(t)));
+    if (ids.has(orchestrator)) return "the orchestrator works this ticket";
+    for (const t of group) {
+      const reason = ticketBlocker(t, {
+        reviewOpen: this.facts.reviews.some((r) => r.ticketKey === t.key),
+        running: false,
+      });
+      if (reason) return group.length > 1 && t !== ticket ? `${t.key}: ${reason}` : reason;
+    }
+    // Fresh reads: status, and every thread on each worktree.
+    const fresh = await this.bb.sdk.threads.list({ threadIds: [...ids], limit: 200 });
+    if (fresh.some((t) => t.archivedAt == null && isRunning(t.status))) return "an agent is running";
+    const envs = [...new Set(fresh.filter((t) => t.archivedAt == null && t.environmentId).map((t) => t.environmentId!))];
+    for (const environmentId of envs) {
+      const users = await this.bb.sdk.threads.list({ environmentId, limit: 200 });
+      const outsider = users.find((t) => t.archivedAt == null && !ids.has(t.id));
+      if (outsider) {
+        const key = this.store.threadTickets(outsider.id)[0]?.ticketKey;
+        const name = outsider.id === orchestrator ? "the orchestrator" : (key ?? `"${outsider.title ?? outsider.id}"`);
+        return `workspace shared with ${name}`;
+      }
+      const prs = group.flatMap((t) => t.prs);
+      const reason = await workspaceBlocker(this.bb, environmentId, (sha) => this.landings.mergedHead(prs, sha));
+      if (reason) return reason;
+    }
+    return null;
+  }
+
+  private async archiveThreads(group: Ticket[]): Promise<void> {
+    const orchestrator = this.store.record().orchestratorThreadId;
+    const archived = new Set<string>();
+    // A lead's archive takes its implementers with it; leads go first.
+    const order = [...new Set([...group.map((t) => t.leadThreadId), ...group.flatMap((t) => t.implementerThreadIds)])];
+    for (const threadId of order) {
+      if (threadId === orchestrator || archived.has(threadId) || this.facts.threads.get(threadId)?.archivedAt != null) continue;
+      try {
+        const result = await this.bb.sdk.threads.archive({ threadId });
+        for (const id of result.archivedThreadIds) archived.add(id);
+        archived.add(threadId);
+      } catch (error) {
+        this.bb.log.warn(`archive ${threadId}: ${String(error).slice(0, 300)}`);
+      }
+    }
+    for (const ticket of group) {
+      const ids = this.ticketThreads(ticket);
+      const count = ids.filter((id) => archived.has(id)).length;
+      if (count === 0) continue;
+      this.store.setArchiveState(ticket.key, "archived", null, ids, `Archived ${count === 1 ? "1 thread" : `${count} threads`}`);
+      for (const id of ids) {
+        const fact = this.facts.threads.get(id);
+        if (fact && archived.has(id)) fact.archivedAt = Date.now();
+      }
+    }
+  }
+
+  /** Brings a ticket's threads back, rebuilding worktrees bb already removed; the board then leaves them alone. */
+  async unarchive(key: string): Promise<Ticket> {
+    const stored = this.store.getTicket(key);
+    if (!stored) throw new Error(`No ticket ${key} on the board.`);
+    const ticket = this.withStage(stored);
+    const ids = ticket.archive?.threadIds.length ? ticket.archive.threadIds : this.ticketThreads(ticket);
+    const orchestrator = this.store.record().orchestratorThreadId;
+    let restored = 0;
+    for (const threadId of ids) {
+      if (threadId === orchestrator) continue;
+      await this.bb.sdk.threads.unarchive({ threadId }).catch((error: unknown) => {
+        this.bb.log.warn(`unarchive ${threadId}: ${String(error).slice(0, 300)}`);
+      });
+    }
+    // One at a time: threads that shared a worktree come back on the same branch, and bb fails overlapping restores.
+    for (const threadId of ids) {
+      if (!(await this.restorable(threadId))) continue;
+      try {
+        await this.bb.sdk.threads.restoreEnvironment({ threadId });
+        restored += 1;
+        for (let i = 0; i < 120; i += 1) {
+          const thread = (await this.bb.sdk.threads.get({ threadId }).catch(() => null)) as { status?: string } | null;
+          if (thread?.status !== "starting") break;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      } catch (error) {
+        this.bb.log.warn(`restore ${threadId}: ${String(error).slice(0, 300)}`);
+      }
+    }
+    const note = `Unarchived ${ids.length === 1 ? "1 thread" : `${ids.length} threads`}${restored ? `, restored ${restored === 1 ? "1 worktree" : `${restored} worktrees`}` : ""}`;
+    this.store.setArchiveState(key, "unarchived", null, ids, note);
+    await this.refreshFacts();
+    this.changed();
+    return this.withStage(this.store.getTicket(key)!);
+  }
+
+  /**
+   * Whether bb removed the thread's worktree and can rebuild it. bb sets
+   * `canRestoreEnvironment` a moment after unarchiving, so a removed worktree
+   * is waited on briefly.
+   */
+  private async restorable(threadId: string): Promise<boolean> {
+    const read = async () =>
+      (await this.bb.sdk.threads.get({ threadId }).catch(() => null)) as {
+        environmentId?: string | null;
+        canRestoreEnvironment?: boolean;
+      } | null;
+    let thread = await read();
+    if (!thread?.environmentId) return false;
+    const env = (await this.bb.sdk.environments.get({ environmentId: thread.environmentId }).catch(() => null)) as {
+      status?: string;
+    } | null;
+    if (env?.status !== "destroyed") return false;
+    for (let i = 0; i < 20 && !thread?.canRestoreEnvironment; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      thread = await read();
+    }
+    return thread?.canRestoreEnvironment === true;
+  }
+
   summary(): BoardSummary {
     const board = this.store.record();
+    const done = this.doneKeys();
     return {
       id: board.id,
       name: board.name,
       orchestratorThreadId: board.orchestratorThreadId,
       options: board.options,
-      openDecisions: this.store.listDecisions({ status: "open" }).length,
+      openDecisions: this.store.listDecisions({ status: "open" }).filter((d) => !done.has(d.ticketKey)).length,
       tickets: this.store.listTickets().length,
+      history: this.store.root.boardEvents(board.id),
     };
+  }
+
+  doneKeys(): Set<string> {
+    return new Set(
+      this.store
+        .listTickets()
+        .map((t) => this.withStage(t))
+        .filter((t) => t.stage === "done")
+        .map((t) => t.key),
+    );
   }
 
   board(): Board {
     const record = this.store.record();
     const tickets = this.store.listTickets().map((t) => this.withStage(t));
+    const done = new Set(tickets.filter((t) => t.stage === "done").map((t) => t.key));
     return {
       board: this.summary(),
       integrations: this.integrations(),
       tickets,
-      reviewsWaiting: this.waitingReviews().filter((r) => r.state === "needs-review"),
-      plansWaiting: this.store.root.waitingRounds(this.boardId),
+      reviewsWaiting: this.waitingReviews().filter((r) => r.state === "needs-review" && !done.has(r.ticketKey)),
+      plansWaiting: this.store.root.waitingRounds(this.boardId).filter((r) => !done.has(r.ticketKey)),
       nextPr: record.options.rules.onePrAtATime ? nextPrToOpen(tickets) : null,
       lastSweepAt: record.lastSweepAt,
       sweepError: record.sweepError,
@@ -447,10 +778,11 @@ export class BoardEngine {
   async detail(key: string): Promise<TicketDetail | null> {
     const stored = this.store.getTicket(key);
     if (!stored) return null;
-    const issueId = this.store.linearIssueId(key);
-    const [linear, reviews] = await Promise.all([
-      issueId && this.integrations().linear ? linearIssue(this.bb, issueId) : Promise.resolve(null),
+    const issueId = this.store.trackerIssueId(key);
+    const [issue, reviews, draftPlan] = await Promise.all([
+      issueId ? this.tracker().issue(issueId) : Promise.resolve(null),
       this.codeReviews(),
+      this.draftPlan(key),
     ]);
     return {
       ticket: this.withStage(stored),
@@ -459,7 +791,9 @@ export class BoardEngine {
       reviews: this.assignReviews(reviews)
         .filter((r) => r.ticketKey === key)
         .map(({ ticketKey: _, ...review }) => review),
-      linear,
+      issue,
+      // A file already sent as the open round is not a draft.
+      draftPlan: draftPlan && stored.planRound?.status === "open" && stored.planRound.path === draftPlan.path ? null : draftPlan,
     };
   }
 
@@ -501,34 +835,70 @@ export class BoardEngine {
     }
     if (links.length === 0) throw new NotTicketThreadError(threadId);
     if (!key) return links[0]!.ticketKey;
-    const wanted = key.trim().toUpperCase();
-    if (links.some((link) => link.ticketKey === wanted)) return wanted;
-    if (!this.config().ticketPattern.test(wanted)) {
+    const tracker = this.tracker();
+    const ctx = { threadId, projectId: this.store.getTicket(links[0]!.ticketKey)?.projectId ?? null };
+    const wanted = await tracker.canonicalKey(key, ctx);
+    if (wanted !== null && links.some((link) => link.ticketKey === wanted)) return wanted;
+    if (wanted === null || !this.config().ticketPattern.test(wanted)) {
       throw new Error(`"${key}" does not look like a ticket key.`);
     }
-    const linear = this.integrations().linear
-      ? (await linearResolve(this.bb, [wanted], threadId)).get(wanted)
-      : undefined;
+    const issue = (await tracker.resolve([wanted], ctx)).get(wanted);
     this.store.linkTicket({
       key: wanted,
       threadId,
-      title: linear?.title ?? null,
-      linearUrl: linear?.url ?? null,
-      linearIssueId: linear?.issueId || null,
-      linearState: linear?.stateName ?? null,
+      title: issue?.title ?? null,
+      trackerUrl: issue?.url ?? null,
+      trackerIssueId: issue?.issueId ?? null,
+      trackerState: issue?.stateName ?? null,
+      trackerStateType: issue?.stateType ?? null,
     });
     return wanted;
   }
 
+  /**
+   * A new question means the plan in review is not final, so an open round is
+   * withdrawn rather than reviewed before the answer is folded in.
+   */
   async ask(
     threadId: string,
     input: Omit<NewDecision, "ticketKey" | "threadId"> & { ticket?: string | null },
-  ): Promise<Decision> {
+  ): Promise<{ decision: Decision; withdrawn: PlanRound | null }> {
     const { ticket, ...rest } = input;
     const ticketKey = await this.ticketFor(threadId, ticket ?? null);
     const decision = this.store.addDecision({ ...rest, ticketKey, threadId });
+    const withdrawn = this.closeOpenRound(ticketKey, threadId, `the agent asked ${decision.ref}`);
     this.changed();
-    return decision;
+    return { decision, withdrawn };
+  }
+
+  /** Takes a plan round off the board at the agent's or the user's request; the ticket goes back to Planning. */
+  async withdrawPlan(threadId: string | null, key: string | null, note: string | null): Promise<PlanRound> {
+    let ticketKey: string;
+    if (threadId) {
+      ticketKey = await this.ticketFor(threadId, key);
+    } else {
+      ticketKey = this.tracker().normalizeKey(key ?? "");
+      if (!this.store.getTicket(ticketKey)) throw new Error(`No ticket ${ticketKey} on the board.`);
+    }
+    const round = this.closeOpenRound(ticketKey, threadId, note);
+    if (!round) throw new Error(`No plan round is open for ${ticketKey}.`);
+    this.changed();
+    return round;
+  }
+
+  private closeOpenRound(ticketKey: string, threadId: string | null, why: string | null): PlanRound | null {
+    const open = this.store.planRounds(ticketKey).find((r) => r.status === "open");
+    if (!open) return null;
+    const round = this.store.root.closeRound(open.id, "withdrawn");
+    this.store.reportStage({
+      ticketKey,
+      threadId,
+      stage: "planning",
+      note: `Plan round ${open.n} withdrawn${why ? `: ${why}` : ""}`,
+      prs: null,
+      milestone: null,
+    });
+    return round;
   }
 
   /** From an agent's thread, or from the CLI with `threadId` null for a known ticket. */
@@ -540,21 +910,36 @@ export class BoardEngine {
       note: string | null;
       prs: PullRequest[] | null;
       milestone: string | null;
+      blockedBy?: string[] | null;
     },
   ): Promise<Ticket> {
     let ticketKey: string;
     if (threadId) {
       ticketKey = await this.ticketFor(threadId, input.ticket);
     } else {
-      ticketKey = (input.ticket ?? "").trim().toUpperCase();
+      ticketKey = this.tracker().normalizeKey(input.ticket ?? "");
       if (!this.store.getTicket(ticketKey)) {
         throw new Error(`No ticket ${ticketKey} on the board; pass the thread it is worked in.`);
       }
     }
-    this.store.reportStage({ ...input, ticketKey, threadId });
+    if (input.stage === "blocked" && !input.blockedBy?.length && !input.note) {
+      throw new Error("Report blocked with blockedBy (the ticket keys you wait on) or a note saying what you wait on.");
+    }
+    const tracker = this.tracker();
+    const ctx = threadId ? { threadId, projectId: this.store.getTicket(ticketKey)?.projectId ?? null } : null;
+    const keys = await Promise.all(
+      (input.blockedBy ?? []).map(async (k) => (ctx && (await tracker.canonicalKey(k, ctx))) || tracker.normalizeKey(k)),
+    );
+    const blockedBy = [...new Set(keys.filter(Boolean))].slice(0, 5);
+    this.store.reportStage({ ...input, blockedBy, ticketKey, threadId });
     await this.refreshReviews();
+    this.trackDone([this.store.getTicket(ticketKey)!]);
     const ticket = this.store.getTicket(ticketKey)!;
     this.changed();
+    if (input.stage === "done") void this.archiveDone().then(() => this.changed());
+    if (input.prs?.some((pr) => pr.state === "merged")) {
+      void this.refreshLandings([ticket]).then(() => this.changed());
+    }
     return this.withStage(ticket);
   }
 
@@ -586,7 +971,7 @@ export function nextPrToOpen(tickets: Ticket[]): NextPr | null {
   }
   if (tickets.some((t) => t.prs.some((pr) => pr.state === "open"))) return null;
   for (const ticket of ordered) {
-    if (ticket.stage === "paused") continue;
+    if (ticket.stage === "paused" || ticket.stage === "blocked") continue;
     const draft = ticket.prs.find((pr) => pr.state === "draft" && pr.number !== null);
     if (draft) return pick(ticket, draft, null);
   }

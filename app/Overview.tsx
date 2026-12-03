@@ -1,16 +1,19 @@
 import { useState, type MouseEvent, type ReactNode } from "react";
-import { UrlLink, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { UrlLink, experimental_useRpcMutation as useRpcMutation, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { CONTROL_HOVER_TRANSITION } from "@/components/ui/motion";
 import { cn } from "@/lib/utils";
-import { STAGES, type Board, type Decision, type PlanRound, type PullRequest, type Stage, type Ticket } from "../src/contract";
+import { STAGES, rpcContract, type Board, type Decision, type PlanRound, type PullRequest, type Stage, type Ticket } from "../src/contract";
 import { useOpenAgentThread, useOpenOrchestratorTab } from "./AgentTabs";
 import { DecisionCard } from "./DecisionCard";
 import { LINK_UNDERLINE, TEXT_LINK, TicketLink } from "./TicketLink";
 import {
   STAGE_HINTS,
+  archiveLabel,
+  onBoard,
   stageLabel,
   WAITS_ON_YOU,
+  STAGE_LABELS,
   ago,
   errorText,
   shortTitle,
@@ -18,16 +21,21 @@ import {
   useOpenTicket,
   useOtherChildren,
   usePresence,
+  useTrackerLabel,
   type Presence,
 } from "./hooks";
 
-const PIPELINE = STAGES.filter((stage) => stage !== "paused");
+const PIPELINE = STAGES.filter((stage) => stage !== "paused" && stage !== "blocked");
 
 export function Overview({ board, decisions }: { board: Board; decisions: Decision[] }) {
+  const go = useGo();
   const [milestone, setMilestone] = useState<string>("all");
   const milestones = [...new Set(board.tickets.map((t) => t.milestone).filter((m): m is string => m !== null))].sort();
-  const shown = board.tickets.filter((t) => milestone === "all" || t.milestone === milestone);
+  const inMilestone = board.tickets.filter((t) => milestone === "all" || t.milestone === milestone);
+  const recentDays = board.board.options.doneRecentDays;
+  const shown = inMilestone.filter((t) => onBoard(t, recentDays));
   const byStage = (stage: Stage) => sortCards(shown.filter((t) => t.stage === stage));
+  const doneTotal = inMilestone.filter((t) => t.stage === "done").length;
   const milestonesOn = board.board.options.milestonePattern.trim() !== "" || milestones.length > 0;
 
   return (
@@ -73,9 +81,11 @@ export function Overview({ board, decisions }: { board: Board; decisions: Decisi
             marker={String(i + 1)}
             tickets={byStage(stage)}
             milestones={milestonesOn}
+            {...(stage === "done" ? { total: doneTotal, onShowAll: () => go.done(board.board.id) } : {})}
           />
         ))}
         <div className="mt-4 border-t border-dashed border-border pt-3">
+          <StageSection stage="blocked" marker="⧗" tickets={byStage("blocked")} milestones={milestonesOn} aside />
           <StageSection stage="paused" marker="‖" tickets={byStage("paused")} milestones={milestonesOn} aside />
         </div>
       </div>
@@ -104,10 +114,11 @@ function OrchestratorBand({ board }: { board: Board }) {
   const others = useOtherChildren(id, leadIds);
   if (!id) return null;
   const me = presence(id);
-  const running = board.tickets.filter((t) =>
+  const active = board.tickets.filter((t) => t.stage !== "done");
+  const running = active.filter((t) =>
     [t.leadThreadId, ...t.implementerThreadIds].some((tid) => presence(tid).running),
   ).length;
-  const milestones = [...new Set(board.tickets.map((t) => t.milestone).filter(Boolean))].sort().join(" and ");
+  const milestones = [...new Set(active.map((t) => t.milestone).filter(Boolean))].sort().join(" and ");
 
   return (
     <div className="grid gap-y-2 border-b border-border px-4 py-4">
@@ -125,7 +136,8 @@ function OrchestratorBand({ board }: { board: Board }) {
         </div>
       </div>
       <p className="text-sm text-muted-foreground">
-        {board.tickets.length} tickets{milestones ? ` across ${milestones}` : ""}, {running} with an agent running.
+        {active.length} open tickets{milestones ? ` across ${milestones}` : ""}, {running} with an agent running.
+        {board.tickets.length > active.length && ` ${board.tickets.length - active.length} done.`}
       </p>
       {others.length > 0 && (
         <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
@@ -288,17 +300,30 @@ function StageSection({
   tickets,
   milestones,
   aside = false,
+  total,
+  onShowAll,
 }: {
   stage: Stage;
   marker: string;
   tickets: Ticket[];
   milestones: boolean;
   aside?: boolean;
+  /** Done only: every Done ticket, of which the board shows the recent ones. */
+  total?: number;
+  onShowAll?: () => void;
 }) {
   const label = stageLabel(stage, milestones);
-  const hint = stage === "in-milestone" && !milestones ? "merged into its base branch" : STAGE_HINTS[stage];
+  const hidden = (total ?? tickets.length) - tickets.length;
+  const hint =
+    stage === "in-milestone" && !milestones
+      ? "merged into its base branch"
+      : hidden > 0
+        ? tickets.length > 0
+          ? "finished recently"
+          : "nothing finished recently"
+        : STAGE_HINTS[stage];
   const yours = WAITS_ON_YOU.has(stage);
-  const empty = tickets.length === 0;
+  const empty = tickets.length === 0 && hidden === 0;
   return (
     <section aria-label={label} className="relative grid grid-cols-[56px_minmax(0,1fr)] py-1.5">
       <div
@@ -322,12 +347,17 @@ function StageSection({
           >
             {label}
           </h3>
-          {!empty && <span className="text-muted-foreground">{tickets.length}</span>}
+          {!empty && <span className="text-muted-foreground">{total ?? tickets.length}</span>}
           <span className={cn("text-xs text-muted-foreground", yours && "text-[var(--brand,var(--attention))]")}>
             {empty ? (yours ? "waits on you, nothing now" : "nothing here") : hint}
           </span>
+          {onShowAll && (total ?? 0) > 0 && (
+            <button type="button" className="ml-auto text-xs text-muted-foreground hover:underline" onClick={onShowAll}>
+              All {total} done tickets →
+            </button>
+          )}
         </div>
-        {!empty && (
+        {tickets.length > 0 && (
           <div className="mb-3.5 mt-2 grid grid-cols-1 gap-2.5 md:grid-cols-[repeat(auto-fill,minmax(330px,1fr))]">
             {tickets.map((t) => (
               <TicketCard key={t.key} ticket={t} />
@@ -388,6 +418,9 @@ function TicketCard({ ticket }: { ticket: Ticket }) {
       </button>
       {ticket.prs.length > 0 && <PrStack prs={ticket.prs} />}
       <CardNote ticket={ticket} />
+      {ticket.stage === "done" && archiveLabel(ticket) && (
+        <p className="text-xs text-muted-foreground">{archiveLabel(ticket)}</p>
+      )}
       {ticket.sharedWith.length > 0 && (
         <p className="text-xs text-muted-foreground">Same agents as {ticket.sharedWith.join(", ")}.</p>
       )}
@@ -410,6 +443,59 @@ function TicketCard({ ticket }: { ticket: Ticket }) {
         })}
       </div>
     </article>
+  );
+}
+
+/** What a Blocked ticket waits on, how each blocking ticket moved since, and the Tell the agent button. */
+export function BlockedNote({ ticket }: { ticket: Ticket }) {
+  const openTicket = useOpenTicket();
+  const tell = useRpcMutation({ contract: rpcContract, method: "ticket.tellUnblocked" });
+  const done = ticket.blockers.filter((b) => b.stage === "done");
+  const untold = done.filter((b) => !b.told);
+  return (
+    <div className="grid gap-1 text-[12.5px]">
+      <p className="text-[var(--warning-text)]">
+        Blocked
+        {ticket.blockedBy.length > 0 && " on "}
+        {ticket.blockedBy.map((key, i) => (
+          <span key={key}>
+            {i > 0 && ", "}
+            {ticket.blockers.find((b) => b.key === key)?.onBoard ? (
+              <button type="button" className="font-semibold hover:underline" onClick={() => openTicket(ticket.boardId, key)}>
+                {key}
+              </button>
+            ) : (
+              <span className="font-semibold">{key}</span>
+            )}
+          </span>
+        ))}
+        {ticket.stageNote && `: ${ticket.stageNote}`}
+      </p>
+      {ticket.blockers
+        .filter((b) => b.onBoard)
+        .map((b) => (
+          <p key={b.key} className={cn("text-muted-foreground", b.stage === "done" && "font-medium text-[var(--success)]")}>
+            {b.stage === "done"
+              ? `${b.key} is Done${b.told ? "; the agent was told." : "."}`
+              : `${b.key} is ${b.stage ? STAGE_LABELS[b.stage] : "on the board"} now${
+                  b.moved ? ` (${b.moved.note ? `${b.moved.note}, ` : ""}${ago(b.moved.at)})` : ", no change since"
+                }.`}
+          </p>
+        ))}
+      {untold.length > 0 && (
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={tell.isPending}
+            onClick={() => void tell.mutate({ boardId: ticket.boardId, key: ticket.key }).catch(() => {})}
+          >
+            Tell the agent
+          </Button>
+          {tell.error && <span className="text-destructive">{errorText(tell.error)}</span>}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -484,6 +570,8 @@ function fromCard(action: () => void) {
 }
 
 function CardNote({ ticket }: { ticket: Ticket }) {
+  const tracker = useTrackerLabel(ticket.boardId);
+  if (ticket.stage === "blocked") return <BlockedNote ticket={ticket} />;
   const review = ticket.openReview;
   if (review?.state === "with-agent") {
     return (
@@ -513,6 +601,10 @@ function CardNote({ ticket }: { ticket: Ticket }) {
   const pushed = ticket.prs.filter((pr) => pr.state !== "local").length;
   const parts: string[] = [];
   if (ticket.stage === "in-review" && merged > 0) parts.push(`${merged} of ${pushed} merged.`);
+  const open = ticket.prs.filter((pr) => pr.state !== "merged" && pr.state !== "closed").length;
+  if (ticket.trackerStateType === "completed" && ticket.stage !== "done" && open > 0) {
+    parts.push(`${tracker} says Done; ${open} PR${open === 1 ? "" : "s"} still open.`);
+  }
   if (ticket.stageNote) parts.push(ticket.stageNote);
   if (parts.length === 0) return null;
   return (

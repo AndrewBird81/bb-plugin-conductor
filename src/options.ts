@@ -3,6 +3,18 @@ import { z } from "zod";
 /** Ticket keys like ABC-123, as Linear and Jira write them. */
 export const DEFAULT_TICKET_PATTERN = "[A-Z][A-Z0-9]+-\\d+";
 
+/** `repo#12`, the way GitHub issues are keyed on the board. */
+export const GITHUB_TICKET_PATTERN = "(?:[\\w.-]+)?#\\d+";
+
+export const TRACKER_IDS = ["linear", "github"] as const;
+export type TrackerId = (typeof TRACKER_IDS)[number];
+
+export const TRACKER_LABELS: Record<TrackerId, string> = { linear: "Linear", github: "GitHub" };
+
+export function defaultTicketPattern(tracker: TrackerId): string {
+  return tracker === "github" ? GITHUB_TICKET_PATTERN : DEFAULT_TICKET_PATTERN;
+}
+
 export const RULE_IDS = [
   "askDecisions",
   "reportStages",
@@ -36,6 +48,7 @@ const rulesSchema = z
 
 /** A board's own settings. Every field has a default, so `{}` is a valid board. */
 export const boardOptionsSchema = z.object({
+  issueTracker: z.enum(TRACKER_IDS).default("linear"),
   ticketPattern: z.string().max(200).default(DEFAULT_TICKET_PATTERN),
   /** Regex on the base branch; empty turns milestones off. */
   milestonePattern: z.string().max(200).default(""),
@@ -50,19 +63,35 @@ export const boardOptionsSchema = z.object({
   rules: rulesSchema,
   /** Free text added to every ticket agent's instructions on this board. */
   extraRules: z.string().max(3000).default(""),
+  /** Archive a Done ticket's lead and implementer threads once it is safe to. */
+  archiveDoneThreads: z.boolean().default(false),
+  /** Days a Done ticket stays on the board; older and archived ones live in the Done list. */
+  doneRecentDays: z.number().int().min(0).max(365).default(3),
+  /** Message a Blocked ticket's agent once every ticket it waits on is Done. */
+  tellBlockedAgents: z.boolean().default(false),
 });
 export type BoardOptions = z.infer<typeof boardOptionsSchema>;
 
+const { rules: _rules, ...optionFields } = boardOptionsSchema.shape;
+/** Without their defaults, so a field left out of a patch stays as it is. */
+const patchFields = Object.fromEntries(
+  Object.entries(optionFields).map(([key, field]) => [key, (field as z.ZodDefault<z.ZodType>).removeDefault().optional()]),
+) as { [K in keyof typeof optionFields]: z.ZodOptional<ReturnType<(typeof optionFields)[K]["removeDefault"]>> };
+
 /** Settings changes from the page or CLI: any subset, rules merged one by one. */
-export const boardOptionsPatchSchema = boardOptionsSchema
-  .omit({ rules: true })
-  .partial()
+export const boardOptionsPatchSchema = z
+  .object(patchFields)
   .extend({ rules: z.object(Object.fromEntries(RULE_IDS.map((id) => [id, z.boolean()]))).partial().optional() });
 export type BoardOptionsPatch = z.infer<typeof boardOptionsPatchSchema>;
 
 export function applyOptionsPatch(current: BoardOptions, patch: BoardOptionsPatch): BoardOptions {
   const { rules, ...rest } = patch;
-  return boardOptionsSchema.parse({ ...current, ...rest, rules: { ...current.rules, ...rules } });
+  const next = { ...current, ...rest, rules: { ...current.rules, ...rules } };
+  // The page sends every option, so compare against the old default rather than checking for a missing pattern.
+  if (next.issueTracker !== current.issueTracker && next.ticketPattern === defaultTicketPattern(current.issueTracker)) {
+    next.ticketPattern = defaultTicketPattern(next.issueTracker);
+  }
+  return boardOptionsSchema.parse(next);
 }
 
 export function compileRegex(source: string, fallback: string): RegExp {
@@ -111,14 +140,14 @@ export const RULES: RuleText[] = [
     title: "Report stages",
     summary: "Agents report stage changes and their PR list so the board stays current.",
     text: () =>
-      "Call conductor_report_stage whenever your ticket changes stage and whenever its PR list changes (send the whole list, bottom of the stack first).",
+      "Call conductor_report_stage whenever your ticket changes stage and whenever its PR list changes (send the whole list, bottom of the stack first). If you cannot continue until another ticket lands, report the stage blocked with blockedBy set to that ticket's key and the reason as the note, then end your turn; report your next stage when you resume.",
   },
   {
     id: "planRounds",
     title: "Plan rounds",
     summary: "Agents write their plan to a file and send it to the board; you mark it up and approve it before they build.",
     text: (user) =>
-      `Before writing code, write your plan to a Markdown file and send it with conductor_submit_plan, then end your turn. ${user} marks it up on the board and approves it or requests changes. On changes, revise the same file and submit it again; once approved, report building and start.`,
+      `Before writing code, write your plan to a Markdown file. Ask any open questions first and wait for the answers; then send the plan with conductor_submit_plan and end your turn. ${user} marks it up on the board and approves it or requests changes. On changes, or when an answer changes the plan, revise the same file and submit it again as a new round; once approved, report building and start. Asking a decision while a round is open withdraws it; withdraw it yourself with conductor_withdraw_plan if the plan needs rework before review.`,
   },
   {
     id: "onePrAtATime",
@@ -177,6 +206,10 @@ export function agentInstructions(
     if (!options.rules[rule.id]) continue;
     if (rule.needs === "code-review-workspace" && !available.codeReview) continue;
     lines.push(`- ${rule.text(options.userName, ticket.key)}`);
+  }
+  if (options.issueTracker === "github") {
+    const number = ticket.key.split("#")[1];
+    if (number) lines.push(`- Start every branch you create for this ticket with its issue number, e.g. \`${number}-short-name\`.`);
   }
   const extra = options.extraRules.trim();
   if (extra) {

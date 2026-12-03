@@ -16,7 +16,8 @@ import {
 } from "./src/contract";
 import { askedNotice } from "./src/decisions";
 import { planPrefix } from "./src/plans";
-import { agentInstructions, RULE_IDS, type BoardOptionsPatch } from "./src/options";
+import { agentInstructions, RULE_IDS, TRACKER_IDS, type BoardOptionsPatch } from "./src/options";
+import type { Gh } from "./src/github";
 import { MIGRATIONS, Store } from "./src/store";
 
 export { rpcContract };
@@ -24,6 +25,7 @@ export { rpcContract };
 export const ASK_TOOL = "conductor_ask_decision";
 export const REPORT_TOOL = "conductor_report_stage";
 export const SUBMIT_PLAN_TOOL = "conductor_submit_plan";
+export const WITHDRAW_PLAN_TOOL = "conductor_withdraw_plan";
 /** Phase Board's tool names, kept so agents started before the rename keep working until they restart. */
 export const LEGACY_TOOLS = { ask: "pb_ask_decision", report: "pb_report_stage" } as const;
 export const SKILL = "conductor";
@@ -44,7 +46,7 @@ const askParameters = z.object({
   recommendation: z.string().trim().max(120).optional(),
   reasoning: z.string().trim().min(1).max(4000),
   blocking: z.boolean(),
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
 });
 
 const prInput = z
@@ -60,23 +62,31 @@ const prInput = z
   .refine((pr) => pr.state !== "local" || pr.label, 'Give work that is not pushed a label, e.g. "route PR"');
 
 const reportParameters = z.object({
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
   stage: reportedStageSchema.optional(),
   note: z.string().trim().max(500).optional(),
   milestone: z.string().trim().max(40).optional(),
   prs: z.array(prInput).max(12).optional(),
+  /** With stage blocked: the ticket keys this ticket waits on. */
+  blockedBy: z.array(z.string().trim().min(1).max(120)).max(5).optional(),
 });
 
 const submitPlanParameters = z.object({
   path: z.string().trim().min(1).max(1000),
-  ticket: z.string().trim().max(40).optional(),
+  ticket: z.string().trim().max(120).optional(),
   summary: z.string().trim().max(500).optional(),
+});
+
+const withdrawPlanParameters = z.object({
+  ticket: z.string().trim().max(120).optional(),
+  note: z.string().trim().max(500).optional(),
 });
 
 const metadataSchema = z.object({ boardId: z.number().int(), ticketKey: z.string(), role: roleSchema });
 
 /** CLI flag → board option, for `bb conductor board set`. */
 const OPTION_FLAGS = {
+  "issue-tracker": "issueTracker",
   "ticket-pattern": "ticketPattern",
   "milestone-pattern": "milestonePattern",
   "milestone-label": "milestoneLabel",
@@ -132,7 +142,8 @@ function parseDecisionId(raw: string): number {
 
 function formatTicket(t: Ticket): string {
   const waiting = t.openDecisions > 0 ? `  [${t.openDecisions} decision${t.openDecisions > 1 ? "s" : ""}]` : "";
-  return `${t.key.padEnd(9)} ${t.stage.padEnd(12)} ${(t.repo ?? "-").padEnd(32)} ${t.title}${waiting}`;
+  const archive = t.archive ? `  [${t.archive.state === "kept" ? `kept: ${t.archive.reason}` : t.archive.state}]` : "";
+  return `${t.key.padEnd(9)} ${t.stage.padEnd(12)} ${(t.repo ?? "-").padEnd(32)} ${t.title}${waiting}${archive}`;
 }
 
 function formatDecision(d: Decision): string {
@@ -144,11 +155,11 @@ function formatDecision(d: Decision): string {
   return [head, ...options, ...answer].join("\n");
 }
 
-export default async function plugin(bb: BbPluginApi) {
+export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
   const db = bb.storage.database();
   bb.storage.migrate(db, MIGRATIONS);
   const store = new Store(db);
-  const conductor = new Conductor(bb, store);
+  const conductor = new Conductor(bb, store, deps.gh);
 
   /** The board a CLI call means: the one given, or the only one there is. */
   const boardOf = (boardId: number | undefined) => {
@@ -178,6 +189,8 @@ export default async function plugin(bb: BbPluginApi) {
     "boards.create": ({ threadId, name }) => conductor.createBoard({ threadId, name }),
     "boards.start": ({ projectId, name }) => conductor.startBoard({ projectId, name }),
     "boards.update": ({ boardId, ...patch }) => conductor.updateBoard(boardId, patch),
+    "boards.setOrchestrator": ({ boardId, threadId, moveChildren }) =>
+      conductor.setOrchestrator(boardId, threadId, { moveChildren: moveChildren ?? true }),
     "boards.remove": ({ boardId }) => ({ removed: conductor.removeBoard(boardId) }),
     "board.list": async ({ boardId }) => {
       const engine = conductor.engine(boardId);
@@ -190,7 +203,9 @@ export default async function plugin(bb: BbPluginApi) {
       await conductor.engine(boardId).sweep();
       return conductor.engine(boardId).board();
     },
-    "decisions.list": ({ status, boardId }) => ({ decisions: conductor.decisions(status, boardId) }),
+    "decisions.list": ({ status, boardId, includeDone }) => ({ decisions: conductor.decisions(status, boardId, includeDone) }),
+    "ticket.unarchive": async ({ boardId, key }) => ({ ticket: await conductor.unarchive(boardId, key) }),
+    "ticket.tellUnblocked": async ({ boardId, key }) => ({ ticket: await conductor.tellUnblocked(boardId, key) }),
     "decisions.answer": ({ id, choice, note }) => conductor.answer(id, choice, note || null),
     "decisions.withdraw": ({ id, note }) => conductor.withdraw(id, note || null),
     "decisions.retryDelivery": ({ id }) => conductor.retryDelivery(id),
@@ -222,7 +237,7 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: askParameters,
     async execute(args: z.infer<typeof askParameters>, { threadId }: { threadId: string }) {
       try {
-        const { decision, userName } = await conductor.ask(threadId, {
+        const { decision, withdrawn, userName } = await conductor.ask(threadId, {
           question: args.question,
           options: args.options.map((o) => ({ label: o.label, detail: o.detail || null })),
           recommendation: args.recommendation || null,
@@ -230,7 +245,10 @@ export default async function plugin(bb: BbPluginApi) {
           blocking: args.blocking,
           ticket: args.ticket || null,
         });
-        return askedNotice(decision, userName);
+        const notice = askedNotice(decision, userName);
+        return withdrawn
+          ? `${notice} Plan round ${withdrawn.n} was withdrawn from the board; once the answer is folded into the plan, submit it again as a new round.`
+          : notice;
       } catch (error) {
         return toolError(error);
       }
@@ -240,7 +258,7 @@ export default async function plugin(bb: BbPluginApi) {
   const reportTool = {
     description: `Report your ticket's stage (${STAGES.join(", ")}) and its pull requests so the Conductor board stays current. Every field is optional; send what changed.`,
     instructions:
-      "Send the full PR list (bottom of the stack first) whenever it changes, each with its state (draft, open, merged, closed, held); unpushed work is state local with a label. If this thread works on several tickets, pass ticket.",
+      "Send the full PR list (bottom of the stack first) whenever it changes, each with its state (draft, open, merged, closed, held); unpushed work is state local with a label. If this thread works on several tickets, pass ticket. When waiting on another ticket, report stage blocked with blockedBy (its keys) and the reason as note.",
     presentation: {
       label: { pending: "Updating the board", completed: "Updated the board" },
       icon: { glyph: "Layers" },
@@ -256,6 +274,7 @@ export default async function plugin(bb: BbPluginApi) {
           note: args.note || null,
           milestone: args.milestone || null,
           prs: args.prs?.map((pr) => toPullRequest(pr, owner)) ?? null,
+          blockedBy: args.blockedBy ?? null,
         });
         return `${ticket.key} is now "${ticket.stage}" on the board.`;
       } catch (error) {
@@ -289,6 +308,25 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: WITHDRAW_PLAN_TOOL,
+    description:
+      "Take your open plan round off the user's Conductor board, for example when the plan needs an answer or a rework before review. The ticket goes back to planning; submit the plan again when it is ready.",
+    presentation: {
+      label: { pending: "Withdrawing the plan", completed: "Withdrew the plan" },
+      icon: { glyph: "FileText" },
+    },
+    parameters: withdrawPlanParameters,
+    async execute(args, { threadId }) {
+      try {
+        const round = await conductor.withdrawPlan(threadId, { ticket: args.ticket || null, note: args.note || null });
+        return `Plan round ${round.n} for ${round.ticketKey} is withdrawn. Submit the plan again with ${SUBMIT_PLAN_TOOL} when it is ready.`;
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
   bb.agents.registerTool({ name: ASK_TOOL, ...askTool });
   bb.agents.registerTool({ name: REPORT_TOOL, ...reportTool });
   // Never offered to new sessions (configure leaves them out); they only answer calls from older ones.
@@ -297,14 +335,21 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.agents.configure((context) => {
     if (conductor.isOrchestrator(context.thread.id)) return { tools: [], skills: [SKILL, SETUP_SKILL] };
+    if (context.origin.kind === "fork") return { tools: [], skills: [SETUP_SKILL] };
     const meta = metadataSchema.safeParse(context.pluginMetadata);
-    const isSideChat = context.origin.kind === "fork";
-    const board = meta.success ? store.getBoard(meta.data.boardId) : null;
-    if (!meta.success || isSideChat || !board) return { tools: [], skills: [SETUP_SKILL] };
+    // A ticket thread spawned with a prompt can start before discovery has
+    // written its metadata; work its role out from its parent and title then.
+    const role = meta.success
+      ? meta.data
+      : Object.keys(context.pluginMetadata).length === 0
+        ? conductor.adoptUnlinkedThread({ ...context.thread, gitRemoteUrl: context.project.gitRemoteUrl })
+        : null;
+    const board = role ? store.getBoard(role.boardId) : null;
+    if (!role || !board) return { tools: [], skills: [SETUP_SKILL] };
     return {
-      tools: [...(board.options.rules.askDecisions ? [ASK_TOOL] : []), REPORT_TOOL, SUBMIT_PLAN_TOOL],
+      tools: [...(board.options.rules.askDecisions ? [ASK_TOOL] : []), REPORT_TOOL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL],
       skills: [SKILL],
-      instructions: agentInstructions(board, { key: meta.data.ticketKey, role: meta.data.role }, { codeReview: conductor.integrationsNow().codeReview }),
+      instructions: agentInstructions(board, { key: role.ticketKey, role: role.role }, { codeReview: conductor.integrationsNow().codeReview }),
     };
   });
 
@@ -318,10 +363,18 @@ export default async function plugin(bb: BbPluginApi) {
       summary: "Conductor: boards of ticket agents, with a decision inbox",
       commands: {
         tickets: cliCommand({
-          summary: "List a board's tickets",
-          options: { ...boardOption, json: { type: "boolean", description: "Print JSON" } },
+          summary: "List a board's tickets that are not Done (--done for Done ones, --all for both)",
+          options: {
+            ...boardOption,
+            done: { type: "boolean", description: "Only Done tickets" },
+            all: { type: "boolean", description: "Every ticket" },
+            json: { type: "boolean", description: "Print JSON" },
+          },
           async run({ options }) {
-            const { tickets } = conductor.engine(boardOf(options.board)).board();
+            const tickets = conductor
+              .engine(boardOf(options.board))
+              .board()
+              .tickets.filter((t) => options.all || (t.stage === "done") === Boolean(options.done));
             if (options.json) return { exitCode: 0, stdout: JSON.stringify(tickets) };
             return { exitCode: 0, stdout: tickets.length ? tickets.map(formatTicket).join("\n") : "No tickets." };
           },
@@ -342,7 +395,7 @@ export default async function plugin(bb: BbPluginApi) {
             json: { type: "boolean", description: "Print JSON" },
           },
           async run({ options }) {
-            const decisions = conductor.decisions(options.all ? "all" : "open", options.board);
+            const decisions = conductor.decisions(options.all ? "all" : "open", options.board, true);
             if (options.json) return { exitCode: 0, stdout: JSON.stringify(decisions) };
             return { exitCode: 0, stdout: decisions.length ? decisions.map(formatDecision).join("\n") : "No decisions." };
           },
@@ -361,6 +414,19 @@ export default async function plugin(bb: BbPluginApi) {
             return { exitCode: decision.deliveryError ? 1 : 0, stdout: `${decision.ref} answered, ${sent}.` };
           },
         }),
+        "withdraw-plan": cliCommand({
+          summary: "Withdraw a ticket's open plan round; the ticket goes back to planning",
+          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123 or repo#12", required: true }],
+          options: { ...boardOption, note: { type: "string", description: "Why (max 500 chars), kept in the ticket's history" } },
+          async run({ positionals, options }) {
+            const round = await conductor.withdrawPlan(null, {
+              boardId: options.board,
+              ticket: positionals.ticket as string,
+              note: options.note ?? null,
+            });
+            return { exitCode: 0, stdout: `Plan round ${round.n} for ${round.ticketKey} withdrawn.` };
+          },
+        }),
         withdraw: cliCommand({
           summary: "Withdraw an open decision and tell the agent",
           positionals: [{ name: "id", description: "Decision id, e.g. D-7", required: true }],
@@ -370,9 +436,18 @@ export default async function plugin(bb: BbPluginApi) {
             return { exitCode: 0, stdout: `${decision.ref} withdrawn.` };
           },
         }),
+        unarchive: cliCommand({
+          summary: "Unarchive a Done ticket's threads; the board then leaves them alone",
+          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123 or repo#12", required: true }],
+          options: boardOption,
+          async run({ positionals, options }) {
+            const ticket = await conductor.unarchive(boardOf(options.board), positionals.ticket as string);
+            return { exitCode: 0, stdout: `${ticket.key}: ${ticket.archive?.state ?? "not archived"}.` };
+          },
+        }),
         report: cliCommand({
           summary: "Set a ticket's stage, PRs, milestone or note (as an agent's report would)",
-          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123", required: true }],
+          positionals: [{ name: "ticket", description: "Ticket key, e.g. ABC-123 or repo#12", required: true }],
           options: {
             ...boardOption,
             thread: {
@@ -380,6 +455,11 @@ export default async function plugin(bb: BbPluginApi) {
               description: "Thread the ticket is worked in; links it when the thread has other tickets",
             },
             stage: { type: "enum", values: [...STAGES], description: "Reported stage" },
+            "blocked-by": {
+              type: "string",
+              repeatable: true,
+              description: "With --stage blocked: a ticket key it waits on (up to 5)",
+            },
             pr: {
               type: "string",
               repeatable: true,
@@ -401,6 +481,7 @@ export default async function plugin(bb: BbPluginApi) {
               note: options.note ?? null,
               milestone: options.milestone ?? null,
               prs: prs && prs.length > 0 ? prs.map((spec) => toPullRequest(parsePrSpec(spec), owner)) : null,
+              blockedBy: (options["blocked-by"] as string[] | undefined) ?? null,
             });
             const prText = ticket.prs.map((pr) => (pr.number ? `#${pr.number}:${pr.state}` : `${pr.label}:local`)).join(" ");
             return {
@@ -481,10 +562,20 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "board set": cliCommand({
-          summary: "Change a board's name, options or rule switches",
+          summary: "Change a board's name, orchestrator thread, options or rule switches",
           positionals: [{ name: "id", description: "Board id", required: true }],
           options: {
             name: { type: "string", description: "New board name" },
+            orchestrator: {
+              type: "string",
+              description:
+                "Hand the board to another orchestrator thread; tickets, decisions, history and plan rounds stay. The old orchestrator's child threads move under it",
+            },
+            "keep-children": {
+              type: "boolean",
+              description: "With --orchestrator: leave the old orchestrator's child threads where they are",
+            },
+            "issue-tracker": { type: "enum", values: [...TRACKER_IDS], description: "Where tickets live: linear or github" },
             "ticket-pattern": { type: "string", description: "Regex for ticket keys in thread titles" },
             "milestone-pattern": { type: "string", description: "Regex on the base branch; empty turns milestones off" },
             "milestone-label": { type: "string", description: "Label made from the match, e.g. M$1" },
@@ -495,6 +586,17 @@ export default async function plugin(bb: BbPluginApi) {
             "github-owner": { type: "string", description: "Owner for PR links built from repo#n" },
             "user-name": { type: "string", description: "How agents refer to you" },
             "extra-rules": { type: "string", stdin: true, description: "Free-text agent rules (max 3000 chars)" },
+            "archive-done-threads": {
+              type: "enum",
+              values: ["on", "off"],
+              description: "Archive a ticket's threads when it's Done",
+            },
+            "done-recent-days": { type: "string", description: "Days a Done ticket stays on the board (0 to 365)" },
+            "tell-blocked-agents": {
+              type: "enum",
+              values: ["on", "off"],
+              description: "Tell a Blocked agent automatically once every ticket it waits on is Done",
+            },
             on: { type: "enum", values: [...RULE_IDS], repeatable: true, description: "Turn rule switches on" },
             off: { type: "enum", values: [...RULE_IDS], repeatable: true, description: "Turn rule switches off" },
           },
@@ -509,8 +611,28 @@ export default async function plugin(bb: BbPluginApi) {
               const value = (options as Record<string, unknown>)[flag];
               if (typeof value === "string") Object.assign(patch, { [key]: value });
             }
-            const board = await conductor.updateBoard(Number(positionals.id), { name: options.name, options: patch });
-            return { exitCode: 0, stdout: JSON.stringify(board, null, 2) };
+            if (options["archive-done-threads"]) patch.archiveDoneThreads = options["archive-done-threads"] === "on";
+            if (options["done-recent-days"] !== undefined) patch.doneRecentDays = Number(options["done-recent-days"]);
+            if (options["tell-blocked-agents"]) patch.tellBlockedAgents = options["tell-blocked-agents"] === "on";
+            const boardId = Number(positionals.id);
+            if (options["keep-children"] && !options.orchestrator) {
+              throw new PluginCliError("--keep-children needs --orchestrator", { code: "invalid_value" });
+            }
+            let stderr: string | undefined;
+            if (options.orchestrator) {
+              const { moved, failed } = await conductor.setOrchestrator(boardId, options.orchestrator as string, {
+                moveChildren: !options["keep-children"],
+              });
+              stderr = [
+                `Board ${boardId} now follows ${(options.orchestrator as string).trim()}.`,
+                options["keep-children"]
+                  ? "Child threads were left in place; move them with `bb thread update <id> --parent-thread <thread>`."
+                  : `Moved ${moved.length} child thread${moved.length === 1 ? "" : "s"} under it.`,
+                ...failed.map((f) => `Could not move ${f.threadId}: ${f.error}`),
+              ].join("\n");
+            }
+            const board = await conductor.updateBoard(boardId, { name: options.name, options: patch });
+            return { exitCode: 0, stdout: JSON.stringify(board, null, 2), ...(stderr ? { stderr } : {}) };
           },
         }),
         "import-phase-board": cliCommand({

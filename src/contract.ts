@@ -15,6 +15,7 @@ export const STAGES = [
   "in-milestone",
   "done",
   "paused",
+  "blocked",
 ] as const;
 export const stageSchema = z.enum(STAGES);
 
@@ -67,6 +68,8 @@ export const planRoundSchema = z.object({
   decidedAt: z.number().nullable(),
   deliveredAt: z.number().nullable(),
   deliveryError: z.string().nullable(),
+  /** The plan file no longer matches this round's copy; the agent has not submitted it again. */
+  fileChanged: z.boolean(),
 });
 export type PlanRound = z.infer<typeof planRoundSchema>;
 
@@ -86,14 +89,39 @@ export const planMarkSchema = z.object({
 });
 export type PlanMark = z.infer<typeof planMarkSchema>;
 
+/**
+ * A Done ticket's threads: archived (by the board or by hand), kept with the
+ * reason the board would not archive them yet, or unarchived by the user,
+ * after which the board leaves them alone.
+ */
+export const ticketArchiveSchema = z.object({
+  state: z.enum(["archived", "kept", "unarchived"]),
+  reason: z.string().nullable(),
+  threadIds: z.array(z.string()),
+  at: z.number(),
+});
+export type TicketArchive = z.infer<typeof ticketArchiveSchema>;
+
+export const blockerSchema = z.object({
+  key: z.string(),
+  onBoard: z.boolean(),
+  stage: stageSchema.nullable(),
+  /** The blocking ticket's latest history entry after this ticket was blocked. */
+  moved: z.object({ stage: stageSchema.nullable(), note: z.string().nullable(), at: z.number() }).nullable(),
+  /** The blocked agent was already told this blocker is Done. */
+  told: z.boolean(),
+});
+export type Blocker = z.infer<typeof blockerSchema>;
+
 export const ticketSchema = z.object({
   boardId: z.number().int(),
   key: z.string(),
   title: z.string(),
   repo: z.string().nullable(),
   projectId: z.string().nullable(),
-  linearUrl: z.string().nullable(),
-  linearState: z.string().nullable(),
+  trackerUrl: z.string().nullable(),
+  trackerState: z.string().nullable(),
+  trackerStateType: z.string().nullable(),
   leadThreadId: z.string(),
   implementerThreadIds: z.array(z.string()),
   environmentId: z.string().nullable(),
@@ -120,6 +148,14 @@ export const ticketSchema = z.object({
     .nullable(),
   openDecisions: z.number().int(),
   blockingDecisions: z.number().int(),
+  /** What a Blocked ticket waits on: ticket keys, with the reason in `stageNote`. Empty unless Blocked was reported. */
+  blockedBy: z.array(z.string()),
+  blockedAt: z.number().nullable(),
+  /** How each blocking ticket on the board stands now; filled in by the board. */
+  blockers: z.array(blockerSchema),
+  /** When the board first saw the ticket Done; null while it is not Done. */
+  doneAt: z.number().nullable(),
+  archive: ticketArchiveSchema.nullable(),
   updatedAt: z.number(),
 });
 export type Ticket = z.infer<typeof ticketSchema>;
@@ -148,7 +184,8 @@ export const decisionSchema = z.object({
 export type Decision = z.infer<typeof decisionSchema>;
 
 export const stageEventSchema = z.object({
-  /** Null for a report that only changed PRs, milestone or the note. */
+  kind: z.enum(["stage", "archived", "unarchived"]),
+  /** Null for a report that only changed PRs, milestone or the note, and for archive entries. */
   stage: stageSchema.nullable(),
   note: z.string().nullable(),
   threadId: z.string().nullable(),
@@ -180,7 +217,7 @@ export const reviewSchema = z.object({
 });
 export type Review = z.infer<typeof reviewSchema>;
 
-export const linearIssueSchema = z.object({
+export const trackerIssueSchema = z.object({
   identifier: z.string(),
   title: z.string(),
   url: z.string().nullable(),
@@ -189,14 +226,16 @@ export const linearIssueSchema = z.object({
   blocks: z.array(z.object({ identifier: z.string(), title: z.string() })),
   related: z.array(z.object({ identifier: z.string(), title: z.string() })),
 });
-export type LinearIssue = z.infer<typeof linearIssueSchema>;
+export type TrackerIssue = z.infer<typeof trackerIssueSchema>;
 
 export const ticketDetailSchema = z.object({
   ticket: ticketSchema,
   decisions: z.array(decisionSchema),
   stageEvents: z.array(stageEventSchema),
   reviews: z.array(reviewSchema),
-  linear: linearIssueSchema.nullable(),
+  issue: trackerIssueSchema.nullable(),
+  /** A plan file for the ticket in the plans folder that the agent has not submitted. */
+  draftPlan: z.object({ path: z.string(), modifiedAt: z.number() }).nullable(),
 });
 export type TicketDetail = z.infer<typeof ticketDetailSchema>;
 
@@ -214,6 +253,14 @@ export type NextPr = z.infer<typeof nextPrSchema>;
 export const integrationsSchema = z.object({ linear: z.boolean(), codeReview: z.boolean() });
 export type Integrations = z.infer<typeof integrationsSchema>;
 
+/** An entry in a board's own history; today only a change of orchestrator thread. */
+export const boardEventSchema = z.object({
+  kind: z.enum(["orchestrator"]),
+  note: z.string().nullable(),
+  at: z.number(),
+});
+export type BoardEvent = z.infer<typeof boardEventSchema>;
+
 export const boardSummarySchema = z.object({
   id: z.number().int(),
   name: z.string(),
@@ -221,6 +268,8 @@ export const boardSummarySchema = z.object({
   options: boardOptionsSchema,
   openDecisions: z.number().int(),
   tickets: z.number().int(),
+  /** The board's own history, newest first. */
+  history: z.array(boardEventSchema),
 });
 export type BoardSummary = z.infer<typeof boardSummarySchema>;
 
@@ -272,15 +321,49 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: boardSummarySchema,
   },
+  /**
+   * Hands the board to another orchestrator thread, keeping its tickets,
+   * decisions, history and plan rounds. With moveChildren, the old
+   * orchestrator's child threads (archived ones too) move under the new one.
+   */
+  "boards.setOrchestrator": {
+    input: z
+      .object({
+        boardId: z.number().int().positive(),
+        threadId: z.string().trim().min(1).max(200),
+        moveChildren: z.boolean().optional(),
+      })
+      .strict(),
+    output: z.object({
+      board: boardSummarySchema,
+      moved: z.array(z.string()),
+      failed: z.array(z.object({ threadId: z.string(), error: z.string() })),
+    }),
+  },
   "boards.remove": { input: boardIdInput, output: z.object({ removed: z.boolean() }) },
   "board.list": { input: boardIdInput, output: boardSchema },
   "board.ticket": {
-    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(40) }).strict(),
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
     output: z.object({ detail: ticketDetailSchema.nullable() }),
   },
   "board.refresh": { input: boardIdInput, output: boardSchema },
+  "ticket.tellUnblocked": {
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
+    output: z.object({ ticket: ticketSchema }),
+  },
+  "ticket.unarchive": {
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
+    output: z.object({ ticket: ticketSchema }),
+  },
   "decisions.list": {
-    input: z.object({ status: z.enum(["open", "all"]), boardId: z.number().int().positive().optional() }).strict(),
+    input: z
+      .object({
+        status: z.enum(["open", "all"]),
+        boardId: z.number().int().positive().optional(),
+        /** Done tickets' open decisions are left out unless asked for. */
+        includeDone: z.boolean().optional(),
+      })
+      .strict(),
     output: z.object({ decisions: z.array(decisionSchema) }),
   },
   "decisions.answer": {
@@ -313,7 +396,7 @@ export const rpcContract = defineRpcContract({
   /** Open plan rounds on every board, for the inbox and the badge. */
   "plans.waiting": { input: z.null(), output: z.object({ rounds: z.array(planRoundSchema) }) },
   "plans.list": {
-    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(40) }).strict(),
+    input: z.object({ boardId: z.number().int().positive(), key: z.string().min(1).max(120) }).strict(),
     output: z.object({ rounds: z.array(planRoundSchema) }),
   },
   "plans.get": {

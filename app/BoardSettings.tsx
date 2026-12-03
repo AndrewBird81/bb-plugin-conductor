@@ -3,11 +3,14 @@ import { experimental_useRpcMutation as useRpcMutation } from "@get-bb/plugin-sd
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { rpcContract } from "../src/contract";
-import { agentInstructions, INSTRUCTIONS_LIMIT, RULES, type BoardOptions, type RuleId } from "../src/options";
-import { errorText, useBoards, useGo } from "./hooks";
+import { rpcContract, type BoardEvent } from "../src/contract";
+import { agentInstructions, INSTRUCTIONS_LIMIT, defaultTicketPattern, RULES, TRACKER_IDS, TRACKER_LABELS, type BoardOptions, type RuleId, type TrackerId } from "../src/options";
+import { errorText, formatTime, useBoards, useGo } from "./hooks";
 
-type TextField = Exclude<keyof BoardOptions, "rules" | "extraRules">;
+type TextField = Exclude<
+  keyof BoardOptions,
+  "rules" | "extraRules" | "archiveDoneThreads" | "doneRecentDays" | "tellBlockedAgents" | "issueTracker"
+>;
 
 const FIELDS: { key: TextField; label: string; hint: string; placeholder?: string }[] = [
   { key: "userName", label: "Your name for agents", hint: "How agents refer to you in questions and messages." },
@@ -26,7 +29,7 @@ const FIELDS: { key: TextField; label: string; hint: string; placeholder?: strin
   {
     key: "plansDir",
     label: "Plans folder",
-    hint: "Folder on the bb server with <date>-<key>-<slug>.md plans. Lets the board spot a plan waiting on you.",
+    hint: "Folder on the bb server with <date>-<key>-<slug>.md plans. A ticket's page shows its file there as a draft until the agent submits it.",
   },
   { key: "githubOwner", label: "GitHub owner", hint: "Builds PR links when agents report repo#123." },
 ];
@@ -51,7 +54,7 @@ export function BoardSettings({ boardId }: { boardId: number }) {
 
   if (!board || !options) return <p className="text-sm text-muted-foreground">Loading…</p>;
   const codeReview = data?.integrations.codeReview ?? false;
-  const preview = agentInstructions({ name, options }, { key: "ABC-123", role: "lead" }, { codeReview });
+  const preview = agentInstructions({ name, options }, { key: options.issueTracker === "github" ? "web#12" : "ABC-123", role: "lead" }, { codeReview });
   const set = (patch: Partial<BoardOptions>) => {
     setOptions({ ...options, ...patch });
     setSaved(false);
@@ -81,8 +84,33 @@ export function BoardSettings({ boardId }: { boardId: number }) {
             setSaved(false);
           }} />
       </Field>
-      <Field label="Orchestrator thread" hint="The thread whose children are this board's tickets.">
-        <code className="text-xs">{board.orchestratorThreadId}</code>
+      <Field
+        label="Orchestrator thread"
+        hint="The thread whose children are this board's tickets. Change it to hand the board to a new thread, for example when the old one died; tickets, decisions, history and plans stay."
+      >
+        <OrchestratorField boardId={boardId} current={board.orchestratorThreadId} history={board.history} />
+      </Field>
+      <Field
+        label="Issue tracker"
+        hint="Where tickets' issues live. Switching on a board with tickets keeps them but clears their issue data."
+      >
+        <select
+          aria-label="Issue tracker"
+          value={options.issueTracker}
+          onChange={(event) => {
+            const issueTracker = event.target.value as TrackerId;
+            // A default pattern follows the tracker; the server also swaps it, this keeps the field in step.
+            const wasDefault = options.ticketPattern === defaultTicketPattern(options.issueTracker);
+            set({ issueTracker, ...(wasDefault ? { ticketPattern: defaultTicketPattern(issueTracker) } : {}) });
+          }}
+          className="h-9 rounded-md border border-input bg-transparent px-2 text-sm"
+        >
+          {TRACKER_IDS.map((id) => (
+            <option key={id} value={id}>
+              {id === "github" ? "GitHub Issues" : TRACKER_LABELS[id]}
+            </option>
+          ))}
+        </select>
       </Field>
       {FIELDS.map((field) => (
         <Field key={field.key} label={field.label} hint={field.hint}>
@@ -93,6 +121,54 @@ export function BoardSettings({ boardId }: { boardId: number }) {
           />
         </Field>
       ))}
+
+      <section className="space-y-3" aria-label="Done tickets">
+        <h2 className="text-sm font-semibold">Done tickets</h2>
+        <Field label="Days on the board" hint="Done tickets stay on the board this long; then they move to the Done list.">
+          <Input
+            type="number"
+            min={0}
+            max={365}
+            value={options.doneRecentDays}
+            onChange={(event) => set({ doneRecentDays: Math.max(0, Math.min(365, Math.trunc(Number(event.target.value) || 0))) })}
+            className="w-24"
+          />
+        </Field>
+        <label className="flex gap-3 text-sm">
+          <Checkbox
+            checked={options.archiveDoneThreads}
+            onCheckedChange={(checked) => set({ archiveDoneThreads: checked === true })}
+            aria-label="Archive a ticket's threads when it's Done"
+            className="mt-0.5"
+          />
+          <span>
+            <span className="font-medium">Archive a ticket's threads when it's Done</span>
+            <span className="block text-muted-foreground">
+              Once no PR is open, the agents are idle, nothing waits on you and every worktree is clean and pushed. bb
+              may then remove the worktree folders; Unarchive on the ticket brings them back.
+            </span>
+          </span>
+        </label>
+      </section>
+
+      <section className="space-y-3" aria-label="Blocked tickets">
+        <h2 className="text-sm font-semibold">Blocked tickets</h2>
+        <label className="flex gap-3 text-sm">
+          <Checkbox
+            checked={options.tellBlockedAgents}
+            onCheckedChange={(checked) => set({ tellBlockedAgents: checked === true })}
+            aria-label="Tell blocked agents automatically when their blocker is Done"
+            className="mt-0.5"
+          />
+          <span>
+            <span className="font-medium">Tell blocked agents automatically when their blocker is Done</span>
+            <span className="block text-muted-foreground">
+              Off: the card shows it and a Tell the agent button. On: the board sends the message once every ticket the
+              agent waits on is Done.
+            </span>
+          </span>
+        </label>
+      </section>
 
       <section className="space-y-3" aria-label="Agent rules">
         <div>
@@ -171,6 +247,102 @@ export function BoardSettings({ boardId }: { boardId: number }) {
         )}
       </div>
     </form>
+  );
+}
+
+/** Its own form action, not part of Save: it moves threads in bb straight away. */
+function OrchestratorField({
+  boardId,
+  current,
+  history,
+}: {
+  boardId: number;
+  current: string;
+  history: BoardEvent[];
+}) {
+  const change = useRpcMutation({ contract: rpcContract, method: "boards.setOrchestrator" });
+  const [editing, setEditing] = useState(false);
+  const [threadId, setThreadId] = useState("");
+  const [moveChildren, setMoveChildren] = useState(true);
+  const [result, setResult] = useState<string | null>(null);
+
+  const submit = () =>
+    void change.mutate({ boardId, threadId: threadId.trim(), moveChildren }).then(({ moved, failed }) => {
+      setEditing(false);
+      setThreadId("");
+      setResult(
+        [
+          moveChildren ? `Moved ${moved.length} thread${moved.length === 1 ? "" : "s"} under it.` : "Child threads were left in place.",
+          failed.length ? `Could not move ${failed.map((f) => f.threadId).join(", ")}.` : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
+    }, () => {});
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-3">
+        <code className="text-xs">{current}</code>
+        {!editing && (
+          <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(true)}>
+            Change…
+          </Button>
+        )}
+      </div>
+      {editing && (
+        <div className="space-y-2" role="group" aria-label="Change the orchestrator">
+          <Input
+            aria-label="New orchestrator thread id"
+            placeholder="thr_…"
+            value={threadId}
+            onChange={(event) => setThreadId(event.target.value)}
+            onKeyDown={(event) => {
+              // Enter would submit the settings form.
+              if (event.key === "Enter") {
+                event.preventDefault();
+                if (threadId.trim()) submit();
+              }
+            }}
+          />
+          <label className="flex gap-3 text-sm">
+            <Checkbox
+              checked={moveChildren}
+              onCheckedChange={(checked) => setMoveChildren(checked === true)}
+              aria-label="Move the old orchestrator's child threads to the new one"
+              className="mt-0.5"
+            />
+            <span className="text-muted-foreground">
+              Move the old orchestrator's child threads, archived ones too, to the new one. Off: move them yourself, or the board
+              keeps the tickets it has but finds no new ones under them.
+            </span>
+          </label>
+          <div className="flex gap-2">
+            <Button type="button" size="sm" disabled={!threadId.trim() || change.isPending} onClick={submit}>
+              Change orchestrator
+            </Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      {change.error && (
+        <p role="alert" className="text-xs text-destructive">
+          {errorText(change.error)}
+        </p>
+      )}
+      {result && <p className="text-xs text-muted-foreground">{result}</p>}
+      {history.length > 0 && (
+        <ul className="space-y-0.5 text-xs text-muted-foreground" aria-label="Orchestrator history">
+          {history.map((event, i) => (
+            <li key={i}>
+              {formatTime(event.at)}: {event.note}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

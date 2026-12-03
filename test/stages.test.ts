@@ -19,6 +19,8 @@ const facts = (overrides: Partial<StageFacts> = {}): StageFacts => ({
   reportedAfterReview: false,
   planRound: null,
   agentRunning: false,
+  trackerDone: false,
+  landed: false,
   ...overrides,
 });
 
@@ -66,7 +68,9 @@ describe("decideStage", () => {
   });
 
   it("keeps a reported stage until the facts move past it", () => {
-    expect(decideStage(facts({ reported: "plan-review" }))).toMatchObject({ stage: "plan-review", source: "reported" });
+    // Plan review needs a round waiting on the user.
+    expect(decideStage(facts({ reported: "plan-review" }))).toMatchObject({ stage: "planning", source: "inferred" });
+    expect(decideStage(facts({ reported: "plan-review", planRound: "open" })).stage).toBe("plan-review");
     expect(decideStage(facts({ reported: "in-review", prs: [pr(1, "draft")] })).stage).toBe("in-review");
     expect(decideStage(facts({ reported: "planning", prs: [pr(1, "open")] }))).toMatchObject({ stage: "in-review", source: "inferred" });
     expect(decideStage(facts({ reported: "done" })).stage).toBe("done");
@@ -96,6 +100,40 @@ describe("decideStage", () => {
 
   it("ends a reported plan review when its round is decided", () => {
     expect(decideStage(facts({ reported: "plan-review", planRound: "approved" })).stage).toBe("building");
+  });
+
+  it("shows Blocked as reported, behind paused, things waiting on the user and Linear Done", () => {
+    const blocked = facts({ reported: "blocked", prs: [pr(56, "draft")], planRound: "approved" });
+    expect(decideStage(blocked)).toMatchObject({ stage: "blocked", source: "reported" });
+    expect(decideStage({ ...blocked, reviewRound: "needs-review" }).stage).toBe("code-review");
+    expect(decideStage({ ...blocked, planRound: "open" }).stage).toBe("plan-review");
+    expect(decideStage({ ...blocked, trackerDone: true, prs: [pr(56, "merged")] }).stage).toBe("done");
+    expect(decideStage({ ...blocked, prs: [pr(56, "open")] }).stage).toBe("blocked");
+  });
+
+  it("moves merged work to Done once its milestone has reached the default branch", () => {
+    expect(decideStage(facts({ prs: [pr(55, "merged")], landed: true }))).toMatchObject({ stage: "done", source: "inferred" });
+    expect(decideStage(facts({ reported: "in-milestone", prs: [pr(55, "merged")], landed: true })).stage).toBe("done");
+    expect(decideStage(facts({ prs: [pr(55, "merged"), pr(56, "draft")], landed: true })).stage).toBe("draft-pr");
+  });
+
+  it("leaves held and closed PRs out of the merged check", () => {
+    expect(decideStage(facts({ prs: [pr(56, "merged"), pr(57, "held")] })).stage).toBe("in-milestone");
+    expect(decideStage(facts({ prs: [pr(56, "merged"), pr(57, "closed")], landed: true })).stage).toBe("done");
+    expect(decideStage(facts({ prs: [pr(57, "held")] })).stage).toBe("draft-pr");
+  });
+
+  it("is Done when the tracker says so and every PR is merged or closed, unless something waits on the user or the ticket is paused", () => {
+    // The tracker closes the ticket when the first PR of a chain merges; the rest keep it open.
+    for (const state of ["open", "draft", "held", "local"] as const) {
+      expect(decideStage(facts({ trackerDone: true, prs: [pr(63, "merged"), pr(64, state)], reported: "in-review" })).stage).not.toBe("done");
+    }
+    const done = facts({ trackerDone: true, prs: [pr(56, "merged"), pr(57, "closed")], reported: "in-review" });
+    expect(decideStage(done)).toMatchObject({ stage: "done", source: "inferred" });
+    expect(decideStage(facts({ trackerDone: true })).stage).toBe("done");
+    expect(decideStage({ ...done, reviewRound: "needs-review" }).stage).toBe("code-review");
+    expect(decideStage({ ...done, planRound: "open" }).stage).toBe("plan-review");
+    expect(decideStage({ ...done, reported: "paused" }).stage).toBe("paused");
   });
 });
 

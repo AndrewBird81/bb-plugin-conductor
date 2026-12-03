@@ -8,7 +8,8 @@ import {
 import { useEffect } from "react";
 import type { ExperimentalBadge } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { CHANGED, rpcContract, type Stage } from "../src/contract";
+import { TRACKER_LABELS } from "../src/options";
+import { CHANGED, rpcContract, type Stage, type Ticket } from "../src/contract";
 
 export const PANEL_PATH = "board";
 
@@ -27,9 +28,17 @@ function useLiveQuery<M extends Method>(
   return query;
 }
 
+/** "Linear" or "GitHub", for the board a ticket sits on. */
+export function useTrackerLabel(boardId: number): string {
+  const board = useBoards().data?.boards.find((b) => b.id === boardId);
+  return TRACKER_LABELS[board?.options.issueTracker ?? "linear"];
+}
+
 export const useBoards = () => useLiveQuery("boards.list", null);
 export const useBoard = (boardId: number | null) => useLiveQuery("board.list", { boardId: boardId ?? 1 }, boardId !== null);
 export const useOpenDecisions = () => useLiveQuery("decisions.list", { status: "open" });
+export const useBoardDecisions = (boardId: number) =>
+  useLiveQuery("decisions.list", { status: "open", boardId, includeDone: true });
 export const useTicketDetail = (boardId: number, key: string) =>
   useLiveQuery("board.ticket", { boardId, key }, key !== "");
 export const useThreadTicket = (threadId: string) => useLiveQuery("thread.ticket", { threadId });
@@ -59,23 +68,47 @@ export function useDecisionBadge(): ExperimentalBadge | null {
 
 /**
  * Where the board page is: `""` (the first board, or Start), `new`,
- * `<boardId>`, `<boardId>/settings` or `<boardId>/<ticket key>`.
+ * `<boardId>`, `<boardId>/settings`, `<boardId>/done` or `<boardId>/<ticket key>`.
  */
 export type Route =
   | { kind: "home" }
   | { kind: "start" }
   | { kind: "board"; boardId: number }
   | { kind: "settings"; boardId: number }
+  | { kind: "done"; boardId: number }
   | { kind: "ticket"; boardId: number; key: string }
   | { kind: "plan"; boardId: number; key: string; round: number | null };
 
+/**
+ * A ticket key as one subPath segment. Keys can hold `#` (GitHub's `repo#12`),
+ * `/`, `%` or spaces, so the key is percent-encoded here to stay one segment.
+ * bb splits the subPath on `/` and percent-encodes each segment again, and the
+ * panel gets its subPath back still encoded, so `parseRoute` decodes a key
+ * segment twice: `sous#88` travels as `sous%2388` and arrives as `sous%252388`.
+ */
+export function keySegment(key: string): string {
+  return encodeURIComponent(key);
+}
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 export function parseRoute(subPath: string): Route {
-  const [first = "", second = "", third = "", fourth = ""] = subPath.split("/").map((part) => decodeURIComponent(part));
+  const [first = "", rawKey = "", rawThird = "", rawFourth = ""] = subPath.split("/");
+  const [third, fourth] = [decodeSegment(rawThird), decodeSegment(rawFourth)];
+  // Undo bb's encoding, then keySegment's.
+  const second = decodeSegment(decodeSegment(rawKey));
   if (first === "") return { kind: "home" };
   if (first === "new") return { kind: "start" };
   const boardId = Number(first);
   if (!Number.isInteger(boardId) || boardId < 1) return { kind: "home" };
   if (second === "settings") return { kind: "settings", boardId };
+  if (second === "done") return { kind: "done", boardId };
   if (second !== "" && third === "plan") {
     const round = Number(fourth);
     return { kind: "plan", boardId, key: second, round: Number.isInteger(round) && round > 0 ? round : null };
@@ -95,12 +128,30 @@ export function useGo() {
   const to = (subPath: string) => navigate.toPluginPanel(PANEL_PATH, { subPath });
   return {
     board: (boardId: number) => to(String(boardId)),
-    ticket: (boardId: number, key: string) => to(`${boardId}/${encodeURIComponent(key)}`),
+    ticket: (boardId: number, key: string) => to(`${boardId}/${keySegment(key)}`),
     settings: (boardId: number) => to(`${boardId}/settings`),
+    done: (boardId: number) => to(`${boardId}/done`),
     plan: (boardId: number, key: string, round?: number) =>
-      to(`${boardId}/${encodeURIComponent(key)}/plan${round ? `/${round}` : ""}`),
+      to(`${boardId}/${keySegment(key)}/plan${round ? `/${round}` : ""}`),
     start: () => to("new"),
   };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** A Done ticket stays on the board for the board's recent window, unless its threads are archived. */
+export function onBoard(ticket: Ticket, recentDays: number, now = Date.now()): boolean {
+  if (ticket.stage !== "done") return true;
+  if (ticket.archive?.state === "archived") return false;
+  return now - (ticket.doneAt ?? now) < recentDays * DAY_MS;
+}
+
+/** What happened to a Done ticket's threads, for cards and the Done list. */
+export function archiveLabel(ticket: Ticket): string | null {
+  const archive = ticket.archive;
+  if (!archive) return null;
+  if (archive.state === "kept") return `kept: ${archive.reason}`;
+  return archive.state === "archived" ? "Archived" : "Unarchived";
 }
 
 export function useOpenTicket() {
@@ -118,6 +169,7 @@ export const STAGE_LABELS: Record<Stage, string> = {
   "in-milestone": "In milestone",
   done: "Done",
   paused: "Paused",
+  blocked: "Blocked",
 };
 
 export const STAGE_HINTS: Record<Stage, string> = {
@@ -130,6 +182,7 @@ export const STAGE_HINTS: Record<Stage, string> = {
   "in-milestone": "merged into the milestone branch",
   done: "milestone in main, or work with no PR finished",
   paused: "stopped on purpose; resume from here",
+  blocked: "waiting on another ticket or outside work",
 };
 
 /** "In milestone" reads "Merged" on boards without milestones. */
