@@ -23,6 +23,11 @@ export interface IssueTracker {
   normalizeKey(raw: string): string;
   /** Full key for a title match or agent input, or null when it cannot be resolved. */
   canonicalKey(raw: string, ctx: TrackerContext): Promise<string | null>;
+  /**
+   * `canonicalKey` without I/O, for a caller that already has the lead's project
+   * remote (agent configuration, which must answer synchronously).
+   */
+  canonicalKeyNow(raw: string, gitRemoteUrl: string | null): string | null;
   /** Issue bindings by lead thread id (Linear's thread binding; GitHub returns an empty map). */
   bindings(leadThreadIds: string[]): Promise<Map<string, TrackerRef>>;
   resolve(keys: string[], ctx: TrackerContext): Promise<Map<string, TrackerRef>>;

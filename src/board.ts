@@ -88,6 +88,11 @@ export class BoardEngine {
     };
   }
 
+  /** The board's current title pattern for ticket keys. */
+  ticketPattern(): RegExp {
+    return this.config().ticketPattern;
+  }
+
   /** Built from the current options on each use, so a settings change applies on the next call. */
   tracker(): IssueTracker {
     return trackerFor(this.config().options, { bb: this.bb, gh: this.gh, integrations: this.integrations });
