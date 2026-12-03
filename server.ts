@@ -189,6 +189,8 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
     "boards.create": ({ threadId, name }) => conductor.createBoard({ threadId, name }),
     "boards.start": ({ projectId, name }) => conductor.startBoard({ projectId, name }),
     "boards.update": ({ boardId, ...patch }) => conductor.updateBoard(boardId, patch),
+    "boards.setOrchestrator": ({ boardId, threadId, moveChildren }) =>
+      conductor.setOrchestrator(boardId, threadId, { moveChildren: moveChildren ?? true }),
     "boards.remove": ({ boardId }) => ({ removed: conductor.removeBoard(boardId) }),
     "board.list": async ({ boardId }) => {
       const engine = conductor.engine(boardId);
@@ -552,10 +554,19 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
           },
         }),
         "board set": cliCommand({
-          summary: "Change a board's name, options or rule switches",
+          summary: "Change a board's name, orchestrator thread, options or rule switches",
           positionals: [{ name: "id", description: "Board id", required: true }],
           options: {
             name: { type: "string", description: "New board name" },
+            orchestrator: {
+              type: "string",
+              description:
+                "Hand the board to another orchestrator thread; tickets, decisions, history and plan rounds stay. The old orchestrator's child threads move under it",
+            },
+            "keep-children": {
+              type: "boolean",
+              description: "With --orchestrator: leave the old orchestrator's child threads where they are",
+            },
             "issue-tracker": { type: "enum", values: [...TRACKER_IDS], description: "Where tickets live: linear or github" },
             "ticket-pattern": { type: "string", description: "Regex for ticket keys in thread titles" },
             "milestone-pattern": { type: "string", description: "Regex on the base branch; empty turns milestones off" },
@@ -595,8 +606,25 @@ export default async function plugin(bb: BbPluginApi, deps: { gh?: Gh } = {}) {
             if (options["archive-done-threads"]) patch.archiveDoneThreads = options["archive-done-threads"] === "on";
             if (options["done-recent-days"] !== undefined) patch.doneRecentDays = Number(options["done-recent-days"]);
             if (options["tell-blocked-agents"]) patch.tellBlockedAgents = options["tell-blocked-agents"] === "on";
-            const board = await conductor.updateBoard(Number(positionals.id), { name: options.name, options: patch });
-            return { exitCode: 0, stdout: JSON.stringify(board, null, 2) };
+            const boardId = Number(positionals.id);
+            if (options["keep-children"] && !options.orchestrator) {
+              throw new PluginCliError("--keep-children needs --orchestrator", { code: "invalid_value" });
+            }
+            let stderr: string | undefined;
+            if (options.orchestrator) {
+              const { moved, failed } = await conductor.setOrchestrator(boardId, options.orchestrator as string, {
+                moveChildren: !options["keep-children"],
+              });
+              stderr = [
+                `Board ${boardId} now follows ${(options.orchestrator as string).trim()}.`,
+                options["keep-children"]
+                  ? "Child threads were left in place; move them with `bb thread update <id> --parent-thread <thread>`."
+                  : `Moved ${moved.length} child thread${moved.length === 1 ? "" : "s"} under it.`,
+                ...failed.map((f) => `Could not move ${f.threadId}: ${f.error}`),
+              ].join("\n");
+            }
+            const board = await conductor.updateBoard(boardId, { name: options.name, options: patch });
+            return { exitCode: 0, stdout: JSON.stringify(board, null, 2), ...(stderr ? { stderr } : {}) };
           },
         }),
         "import-phase-board": cliCommand({

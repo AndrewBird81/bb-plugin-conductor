@@ -156,12 +156,95 @@ export class Conductor {
   ): Promise<BoardSummary> {
     const current = this.store.getBoard(boardId);
     if (!current) throw new Error(`No board ${boardId}.`);
+    // Through the same checks and history as a deliberate change; child threads stay where they are.
+    if (patch.orchestratorThreadId !== undefined && patch.orchestratorThreadId.trim() !== current.orchestratorThreadId) {
+      await this.setOrchestrator(boardId, patch.orchestratorThreadId, { moveChildren: false });
+    }
     const options = patch.options ? applyOptionsPatch(current.options, patch.options) : undefined;
-    this.store.updateBoard(boardId, { name: patch.name, orchestratorThreadId: patch.orchestratorThreadId, options });
+    this.store.updateBoard(boardId, { name: patch.name, options });
     if (options && options.issueTracker !== current.options.issueTracker) await this.engine(boardId).trackerChanged();
     await this.engine(boardId).sweep();
     this.changed();
     return this.engine(boardId).summary();
+  }
+
+  /**
+   * Hands a board to another orchestrator thread, for example when the old
+   * one died. The board keeps its id, options, tickets, decisions, history
+   * and plan rounds; tickets are keyed by the board, so the threads found
+   * under the new orchestrator match their stored tickets and reports. With
+   * moveChildren, the old orchestrator's children (archived ones too) and any
+   * of the board's ticket threads left without a parent move under the new one.
+   */
+  async setOrchestrator(
+    boardId: number,
+    threadId: string,
+    { moveChildren }: { moveChildren: boolean },
+  ): Promise<{ board: BoardSummary; moved: string[]; failed: { threadId: string; error: string }[] }> {
+    const current = this.store.getBoard(boardId);
+    if (!current) throw new Error(`No board ${boardId}.`);
+    const id = threadId.trim();
+    const from = current.orchestratorThreadId;
+    if (id === from) throw new Error(`Thread ${id} is already board ${boardId}'s orchestrator.`);
+    const other = this.store.boardForOrchestrator(id);
+    if (other) throw new Error(`Thread ${id} already runs board ${other.id} (${other.name}).`);
+    if (this.store.threadLinks(id).some((link) => link.boardId === boardId)) {
+      throw new Error(`Thread ${id} is a ticket thread on board ${boardId}; pick a thread outside the board.`);
+    }
+    const thread = await this.bb.sdk.threads.get({ threadId: id }).catch(() => null);
+    if (!thread) throw new Error(`No thread ${id}.`);
+    if ((thread as { archivedAt?: number | null }).archivedAt != null) throw new Error(`Thread ${id} is archived; unarchive it first.`);
+
+    const engine = this.engine(boardId);
+    const { moved, failed } = moveChildren ? await this.moveChildren(boardId, from, id) : { moved: [], failed: [] };
+    const what = moveChildren ? `; moved ${moved.length} thread${moved.length === 1 ? "" : "s"}${failed.length ? `, ${failed.length} failed` : ""}` : "";
+    this.store.setOrchestrator(boardId, id, `Orchestrator changed from ${from} to ${id}${what}.`);
+    await engine.sweep();
+    this.changed();
+    return { board: engine.summary(), moved, failed };
+  }
+
+  /** Reparents the old orchestrator's children, and the board's leads bb released from it, under `to`. */
+  private async moveChildren(
+    boardId: number,
+    from: string,
+    to: string,
+  ): Promise<{ moved: string[]; failed: { threadId: string; error: string }[] }> {
+    const threads = this.bb.sdk.threads;
+    const ids = new Set<string>();
+    for (const archived of [false, true]) {
+      for (const child of await threads.list({ parentThreadId: from, archived, limit: 200 })) ids.add(child.id);
+    }
+    // Archiving a thread can leave its children without a parent; the board still knows its leads.
+    const leads = [...new Set(this.store.board(boardId).listTickets().map((t) => t.leadThreadId))].filter((id) => !ids.has(id));
+    for (let i = 0; i < leads.length; i += 200) {
+      const batch = leads.slice(i, i + 200);
+      for (const archived of [false, true]) {
+        for (const lead of await threads.list({ threadIds: batch, archived, limit: 200 })) {
+          if (lead.parentThreadId === null || lead.parentThreadId === from) ids.add(lead.id);
+        }
+      }
+    }
+    // Never move the new orchestrator, or a thread above it, under itself.
+    ids.delete(to);
+    const ancestors = await threads
+      .experimental_listAncestors({ threadIds: [to] })
+      .then((result) => result.threads[0]?.ancestorIds ?? [])
+      .catch(() => [] as string[]);
+    for (const id of ancestors) ids.delete(id);
+
+    const moved: string[] = [];
+    const failed: { threadId: string; error: string }[] = [];
+    for (const threadId of ids) {
+      try {
+        await threads.update({ threadId, parentThreadId: to });
+        moved.push(threadId);
+      } catch (error) {
+        this.bb.log.warn(`move thread ${threadId} to ${to}: ${String(error)}`);
+        failed.push({ threadId, error: String(error).slice(0, 300) });
+      }
+    }
+    return { moved, failed };
   }
 
   removeBoard(boardId: number): boolean {

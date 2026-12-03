@@ -9,7 +9,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import plugin, { ASK_TOOL, LEGACY_TOOLS, REPORT_TOOL, SETUP_SKILL, SKILL, SUBMIT_PLAN_TOOL, WITHDRAW_PLAN_TOOL } from "../server";
-import type { Board, Decision, PlanMark, PlanRound, Ticket, TicketDetail } from "../src/contract";
+import type { Board, BoardSummary, Decision, PlanMark, PlanRound, Ticket, TicketDetail } from "../src/contract";
 import { agentInstructions, boardOptionsSchema, type BoardOptions } from "../src/options";
 import { MIGRATIONS, Store } from "../src/store";
 import { parseGithubRemote } from "../src/trackers/github";
@@ -33,6 +33,10 @@ interface World {
   removed: string[];
   /** Awaited before each projects.list, to hold a sweep mid-way. */
   beforeProjects: (() => Promise<void>) | null;
+  /** Thread ids bb does not know. */
+  gone: string[];
+  /** Thread ids whose move to another parent fails. */
+  failMove: string[];
 }
 
 function thread(id: string, parentThreadId: string, title: string, extra = {}) {
@@ -89,11 +93,18 @@ async function setup(
     workspaces: {},
     removed: [],
     beforeProjects: null,
+    gone: [],
+    failMove: [],
     ...options.world,
   };
   const metadata = new Map<string, Record<string, unknown>>();
   const sent: { threadId: string; text: string; originPluginId?: string; mode: string }[] = [];
-  const calls: { archive: string[]; unarchive: string[]; restore: string[] } = { archive: [], unarchive: [], restore: [] };
+  const calls: { archive: string[]; unarchive: string[]; restore: string[]; update: string[] } = {
+    archive: [],
+    unarchive: [],
+    restore: [],
+    update: [],
+  };
   const gets: Record<string, number> = {};
   let restoring: string | null = null;
   const allThreads = () => Object.values(world.children).flat();
@@ -110,13 +121,40 @@ async function setup(
     agentSkillIds: [SKILL, SETUP_SKILL],
     sdk: {
       threads: {
-        get: async ({ threadId }: { threadId: string }) => ({
-          id: threadId,
-          title: threadId === ORCH ? "Orchestrator" : threadId,
-          environmentId: `env_${threadId}`,
-          // bb sets the flag a moment after unarchiving.
-          canRestoreEnvironment: world.removed.includes(threadId) && (gets[threadId] = (gets[threadId] ?? 0) + 1) > 1,
-          status: restoring === threadId ? ((restoring = null), "starting") : "idle",
+        get: async ({ threadId }: { threadId: string }) => {
+          if (world.gone.includes(threadId)) throw new Error(`thread ${threadId} not found`);
+          return {
+            id: threadId,
+            archivedAt: allThreads().find((t) => t.id === threadId)?.archivedAt ?? null,
+            title: threadId === ORCH ? "Orchestrator" : threadId,
+            environmentId: `env_${threadId}`,
+            // bb sets the flag a moment after unarchiving.
+            canRestoreEnvironment: world.removed.includes(threadId) && (gets[threadId] = (gets[threadId] ?? 0) + 1) > 1,
+            status: restoring === threadId ? ((restoring = null), "starting") : "idle",
+          };
+        },
+        update: async ({ threadId, parentThreadId }: { threadId: string; parentThreadId: string }) => {
+          if (world.failMove.includes(threadId)) throw new Error("move refused");
+          calls.update.push(threadId);
+          for (const [parent, children] of Object.entries(world.children)) {
+            const found = children.find((t) => t.id === threadId);
+            if (!found) continue;
+            world.children[parent] = children.filter((t) => t !== found);
+            (found as { parentThreadId: string | null }).parentThreadId = parentThreadId;
+            (world.children[parentThreadId] ??= []).push(found);
+          }
+          return {};
+        },
+        experimental_listAncestors: async ({ threadIds }: { threadIds: string[] }) => ({
+          threads: threadIds.map((threadId) => {
+            const ancestorIds: string[] = [];
+            let at = allThreads().find((t) => t.id === threadId);
+            while (at?.parentThreadId) {
+              ancestorIds.push(at.parentThreadId);
+              at = allThreads().find((t) => t.id === at!.parentThreadId);
+            }
+            return { threadId, ancestorIds };
+          }),
         }),
         archive: async ({ threadId }: { threadId: string }) => {
           calls.archive.push(threadId);
@@ -138,12 +176,14 @@ async function setup(
           parentThreadId,
           threadIds,
           environmentId,
-        }: { parentThreadId?: string; threadIds?: string[]; environmentId?: string } = {}) =>
-          threadIds
+          archived,
+        }: { parentThreadId?: string; threadIds?: string[]; environmentId?: string; archived?: boolean } = {}) =>
+          (threadIds
             ? allThreads().filter((t) => threadIds.includes(t.id))
             : environmentId
               ? allThreads().filter((t) => t.environmentId === environmentId)
-              : (world.children[parentThreadId ?? ""] ?? []),
+              : (world.children[parentThreadId ?? ""] ?? [])
+          ).filter((t) => archived === undefined || (t.archivedAt != null) === archived),
         events: {
           list: async ({ threadId }: { threadId: string }) =>
             (world.replies[threadId] ?? []).map((reply, i) => ({ type: "client/turn/requested", seq: i, ...reply })),
@@ -452,6 +492,114 @@ describe("ticket discovery", () => {
     expect(board.sweepError).toBeNull();
     expect(board.tickets.find((t) => t.key === "ABC-101")).toMatchObject({ title: "avatar uploads", trackerUrl: null, stage: "planning" });
     expect(board.reviewsWaiting).toEqual([]);
+  });
+});
+
+describe("changing the orchestrator", () => {
+  const NEW = "thr_orch_new";
+  const summaryOf = async (harness: Harness) =>
+    ((await harness.behavior.callRpc("boards.list", null)) as { boards: BoardSummary[] }).boards[0]!;
+  const childIds = (world: World, parent: string) => (world.children[parent] ?? []).map((t) => t.id).sort();
+
+  it("hands the board to a new thread, moving every child, and keeps its tickets, reports, decisions and history", async () => {
+    const { harness, world, metadata } = await setup();
+    await harness.behavior.runCli(["report", "ABC-102", "--stage", "building", "--note", "routes done"]);
+    await ask(harness, "thr_impl1");
+    (world.children[ORCH]!.find((t) => t.id === "thr_lead2") as { archivedAt: number | null }).archivedAt = 5;
+
+    const result = await harness.behavior.runCli(["board", "set", "1", "--orchestrator", NEW]);
+    expect(result).toMatchObject({ exitCode: 0 });
+    expect(result.stderr).toBe(`Board 1 now follows ${NEW}.\nMoved 3 child threads under it.`);
+    expect(childIds(world, NEW)).toEqual(["thr_lead1", "thr_lead2", "thr_other"]);
+    expect(childIds(world, ORCH)).toEqual([]);
+
+    const summary = await summaryOf(harness);
+    expect(summary).toMatchObject({ id: 1, orchestratorThreadId: NEW, tickets: 2, openDecisions: 1 });
+    expect(summary.history).toEqual([
+      { kind: "orchestrator", note: `Orchestrator changed from ${ORCH} to ${NEW}; moved 3 threads.`, at: expect.any(Number) },
+    ]);
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.tickets.find((t) => t.key === "ABC-102")).toMatchObject({ reportedStage: "building", stageNote: "routes done" });
+    const { detail } = (await harness.behavior.callRpc("board.ticket", { boardId: 1, key: "ABC-102" })) as { detail: TicketDetail };
+    expect(detail.stageEvents.map((e) => e.note)).toContain("routes done");
+    expect(metadata.get("thr_impl1")).toEqual({ boardId: 1, ticketKey: "ABC-101", role: "implementer" });
+
+    // The new orchestrator's next ticket is found, and agents keep their tools.
+    world.children[NEW]!.push(thread("thr_lead3", NEW, "ABC-103 api route"));
+    const refreshed = (await harness.behavior.callRpc("board.refresh", { boardId: 1 })) as Board;
+    expect(refreshed.tickets.map((t) => t.key)).toEqual(["ABC-101", "ABC-102", "ABC-103"]);
+    expect(await ask(harness, "thr_lead3")).toContain("D-2");
+  });
+
+  it("gives the new thread the orchestrator's skill and takes it from the old one", async () => {
+    const { harness } = await setup();
+    await harness.behavior.callRpc("boards.setOrchestrator", { boardId: 1, threadId: NEW });
+    const skills = async (threadId: string) =>
+      (await harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id: threadId } }))).skills;
+    expect(await skills(NEW)).toEqual([SKILL, SETUP_SKILL]);
+    expect(await skills(ORCH)).toEqual([SETUP_SKILL]);
+  });
+
+  it("moves ticket threads that lost their parent when the old orchestrator was archived", async () => {
+    const { harness, world } = await setup();
+    const lead1 = world.children[ORCH]!.find((t) => t.id === "thr_lead1")!;
+    world.children[ORCH] = world.children[ORCH]!.filter((t) => t !== lead1);
+    (lead1 as { parentThreadId: string | null }).parentThreadId = null;
+    world.children.released = [lead1];
+
+    const { moved } = (await harness.behavior.callRpc("boards.setOrchestrator", { boardId: 1, threadId: NEW })) as { moved: string[] };
+    expect(moved.sort()).toEqual(["thr_lead1", "thr_lead2", "thr_other"]);
+    expect(childIds(world, NEW)).toEqual(["thr_lead1", "thr_lead2", "thr_other"]);
+  });
+
+  it("leaves child threads in place on request, keeping the tickets it has", async () => {
+    const { harness, world, calls } = await setup();
+    await harness.behavior.runCli(["report", "ABC-102", "--stage", "building"]);
+    const result = await harness.behavior.runCli(["board", "set", "1", "--orchestrator", NEW, "--keep-children", "--name", "Renamed"]);
+    expect(result.stderr).toContain("Child threads were left in place");
+    expect(calls.update).toEqual([]);
+    expect(childIds(world, ORCH)).toEqual(["thr_lead1", "thr_lead2", "thr_other"]);
+    const board = (await harness.behavior.callRpc("board.list", { boardId: 1 })) as Board;
+    expect(board.board).toMatchObject({ name: "Renamed", orchestratorThreadId: NEW });
+    expect(board.tickets.map((t) => [t.key, t.reportedStage])).toEqual([
+      ["ABC-101", null],
+      ["ABC-102", "building"],
+    ]);
+    expect((await summaryOf(harness)).history[0]!.note).toBe(`Orchestrator changed from ${ORCH} to ${NEW}.`);
+  });
+
+  it("reports threads it could not move and moves the rest", async () => {
+    const { harness, world } = await setup({ world: { failMove: ["thr_other"] } });
+    const result = await harness.behavior.runCli(["board", "set", "1", "--orchestrator", NEW]);
+    expect(result.stderr).toContain("Moved 2 child threads under it.\nCould not move thr_other: Error: move refused");
+    expect(childIds(world, ORCH)).toEqual(["thr_other"]);
+    expect((await summaryOf(harness)).history[0]!.note).toContain("moved 2 threads, 1 failed");
+  });
+
+  it("refuses the current orchestrator, another board's, a ticket thread, an unknown or archived thread", async () => {
+    const { harness, world } = await setup({ world: { gone: ["thr_gone"] } });
+    world.children.thr_orch2 = [];
+    world.children.archived = [thread("thr_old", "", "Old orchestrator", { archivedAt: 3 })];
+    await harness.behavior.callRpc("boards.create", { threadId: "thr_orch2", name: "Second" });
+    const change = (threadId: string) => harness.behavior.callRpc("boards.setOrchestrator", { boardId: 1, threadId });
+    await expect(change(ORCH)).rejects.toThrow("already board 1's orchestrator");
+    await expect(change("thr_orch2")).rejects.toThrow("already runs board 2 (Second)");
+    await expect(change("thr_impl1")).rejects.toThrow("is a ticket thread on board 1");
+    await expect(change("thr_gone")).rejects.toThrow("No thread thr_gone");
+    await expect(change("thr_old")).rejects.toThrow("is archived");
+    await expect(harness.behavior.callRpc("boards.update", { boardId: 1, orchestratorThreadId: "thr_orch2" })).rejects.toThrow(
+      "already runs board 2",
+    );
+    expect(await harness.behavior.runCli(["board", "set", "1", "--keep-children"])).toMatchObject({ exitCode: 1 });
+    expect((await summaryOf(harness)).orchestratorThreadId).toBe(ORCH);
+  });
+
+  it("drops the board's history with the board", async () => {
+    const { harness, bb } = await setup();
+    await harness.behavior.callRpc("boards.setOrchestrator", { boardId: 1, threadId: NEW, moveChildren: false });
+    await harness.behavior.callRpc("boards.remove", { boardId: 1 });
+    const store = new Store(bb.storage.database() as unknown as Database.Database);
+    expect(store.boardEvents(1)).toEqual([]);
   });
 });
 

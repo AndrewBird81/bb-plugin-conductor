@@ -3,9 +3,9 @@ import { experimental_useRpcMutation as useRpcMutation } from "@get-bb/plugin-sd
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { rpcContract } from "../src/contract";
+import { rpcContract, type BoardEvent } from "../src/contract";
 import { agentInstructions, INSTRUCTIONS_LIMIT, defaultTicketPattern, RULES, TRACKER_IDS, TRACKER_LABELS, type BoardOptions, type RuleId, type TrackerId } from "../src/options";
-import { errorText, useBoards, useGo } from "./hooks";
+import { errorText, formatTime, useBoards, useGo } from "./hooks";
 
 type TextField = Exclude<
   keyof BoardOptions,
@@ -84,8 +84,11 @@ export function BoardSettings({ boardId }: { boardId: number }) {
             setSaved(false);
           }} />
       </Field>
-      <Field label="Orchestrator thread" hint="The thread whose children are this board's tickets.">
-        <code className="text-xs">{board.orchestratorThreadId}</code>
+      <Field
+        label="Orchestrator thread"
+        hint="The thread whose children are this board's tickets. Change it to hand the board to a new thread, for example when the old one died; tickets, decisions, history and plans stay."
+      >
+        <OrchestratorField boardId={boardId} current={board.orchestratorThreadId} history={board.history} />
       </Field>
       <Field
         label="Issue tracker"
@@ -244,6 +247,102 @@ export function BoardSettings({ boardId }: { boardId: number }) {
         )}
       </div>
     </form>
+  );
+}
+
+/** Its own form action, not part of Save: it moves threads in bb straight away. */
+function OrchestratorField({
+  boardId,
+  current,
+  history,
+}: {
+  boardId: number;
+  current: string;
+  history: BoardEvent[];
+}) {
+  const change = useRpcMutation({ contract: rpcContract, method: "boards.setOrchestrator" });
+  const [editing, setEditing] = useState(false);
+  const [threadId, setThreadId] = useState("");
+  const [moveChildren, setMoveChildren] = useState(true);
+  const [result, setResult] = useState<string | null>(null);
+
+  const submit = () =>
+    void change.mutate({ boardId, threadId: threadId.trim(), moveChildren }).then(({ moved, failed }) => {
+      setEditing(false);
+      setThreadId("");
+      setResult(
+        [
+          moveChildren ? `Moved ${moved.length} thread${moved.length === 1 ? "" : "s"} under it.` : "Child threads were left in place.",
+          failed.length ? `Could not move ${failed.map((f) => f.threadId).join(", ")}.` : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
+    }, () => {});
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-3">
+        <code className="text-xs">{current}</code>
+        {!editing && (
+          <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(true)}>
+            Change…
+          </Button>
+        )}
+      </div>
+      {editing && (
+        <div className="space-y-2" role="group" aria-label="Change the orchestrator">
+          <Input
+            aria-label="New orchestrator thread id"
+            placeholder="thr_…"
+            value={threadId}
+            onChange={(event) => setThreadId(event.target.value)}
+            onKeyDown={(event) => {
+              // Enter would submit the settings form.
+              if (event.key === "Enter") {
+                event.preventDefault();
+                if (threadId.trim()) submit();
+              }
+            }}
+          />
+          <label className="flex gap-3 text-sm">
+            <Checkbox
+              checked={moveChildren}
+              onCheckedChange={(checked) => setMoveChildren(checked === true)}
+              aria-label="Move the old orchestrator's child threads to the new one"
+              className="mt-0.5"
+            />
+            <span className="text-muted-foreground">
+              Move the old orchestrator's child threads, archived ones too, to the new one. Off: move them yourself, or the board
+              keeps the tickets it has but finds no new ones under them.
+            </span>
+          </label>
+          <div className="flex gap-2">
+            <Button type="button" size="sm" disabled={!threadId.trim() || change.isPending} onClick={submit}>
+              Change orchestrator
+            </Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      {change.error && (
+        <p role="alert" className="text-xs text-destructive">
+          {errorText(change.error)}
+        </p>
+      )}
+      {result && <p className="text-xs text-muted-foreground">{result}</p>}
+      {history.length > 0 && (
+        <ul className="space-y-0.5 text-xs text-muted-foreground" aria-label="Orchestrator history">
+          {history.map((event, i) => (
+            <li key={i}>
+              {formatTime(event.at)}: {event.note}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

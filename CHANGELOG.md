@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Hand a board to another orchestrator thread, for example when the old one died: `bb conductor board set <id> --orchestrator <thread id>`, or **Change…** next to the orchestrator in Settings. The board keeps its id, options, tickets, reported stages, decisions, history and plan rounds.
+- The old orchestrator's child threads, archived ones too, and ticket threads left without a parent move under the new thread. `--keep-children` (or the box in Settings) leaves them in place; threads that cannot be moved are listed.
+- The new thread must exist, not be archived, not run another board and not be one of the board's ticket threads. `boards.update` with an orchestrator goes through the same checks.
+- Boards keep a history of orchestrator changes, shown under the orchestrator in Settings.
+
 ## 0.6.0
 
 - Each board has an Issue tracker setting: Linear (default) or GitHub Issues. Switching keeps the tickets and clears their issue data.

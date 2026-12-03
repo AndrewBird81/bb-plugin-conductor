@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type {
+  BoardEvent,
   Decision,
   PlanMark,
   PlanRound,
@@ -134,6 +135,14 @@ export const MIGRATIONS = [
   `ALTER TABLE tickets RENAME COLUMN linear_issue_id TO tracker_issue_id`,
   `ALTER TABLE tickets RENAME COLUMN linear_state TO tracker_state`,
   `ALTER TABLE tickets RENAME COLUMN linear_state_type TO tracker_state_type`,
+  // Board-level history, such as a change of orchestrator thread.
+  `CREATE TABLE board_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    note TEXT,
+    at INTEGER NOT NULL
+  )`,
 ];
 
 export interface BoardRecord {
@@ -294,11 +303,35 @@ export class Store {
   removeBoard(id: number): boolean {
     return this.db.transaction(() => {
       this.db.prepare(`DELETE FROM plan_marks WHERE round_id IN (SELECT id FROM plan_rounds WHERE board_id = ?)`).run(id);
-      for (const table of ["tickets", "thread_tickets", "decisions", "stage_events", "plan_rounds"]) {
+      for (const table of ["tickets", "thread_tickets", "decisions", "stage_events", "plan_rounds", "board_events"]) {
         this.db.prepare(`DELETE FROM ${table} WHERE board_id = ?`).run(id);
       }
       return this.db.prepare(`DELETE FROM boards WHERE id = ?`).run(id).changes === 1;
     })();
+  }
+
+  /**
+   * Points a board at another orchestrator thread and records it in the
+   * board's history. Tickets, decisions, history and plan rounds are keyed by
+   * the board, so they all stay.
+   */
+  setOrchestrator(id: number, threadId: string, note: string): BoardRecord {
+    return this.db.transaction(() => {
+      const board = this.updateBoard(id, { orchestratorThreadId: threadId });
+      this.db
+        .prepare(`INSERT INTO board_events (board_id, kind, note, at) VALUES (?, 'orchestrator', ?, ?)`)
+        .run(id, note, this.now());
+      return board;
+    })();
+  }
+
+  /** A board's own history, newest first. */
+  boardEvents(boardId: number): BoardEvent[] {
+    return (
+      this.db
+        .prepare(`SELECT kind, note, at FROM board_events WHERE board_id = ? ORDER BY at DESC, id DESC LIMIT 20`)
+        .all(boardId) as BoardEvent[]
+    ).map((row) => ({ kind: row.kind, note: row.note, at: row.at }));
   }
 
   setSweep(boardId: number, error: string | null): void {
